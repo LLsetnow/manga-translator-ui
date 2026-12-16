@@ -42,6 +42,7 @@ CACHE_WRITE_LOCK = Lock()
 SHARED_BACKEND_PROTOCOL = "manga-translator-ui-shared-v2"
 PAGE_PROGRESS_VERSION = 1
 BATCH_BINARY_STREAM_VERSION = 1
+BATCH_PATCH_STREAM_VERSION = 1
 PAGE_PROGRESS_TRACE_PATH = FilePath(tempfile.gettempdir()) / "immersive-translate" / "page-progress.jsonl"
 
 
@@ -201,6 +202,11 @@ def _build_binary_result_frame(meta: dict, image_bytes: bytes) -> bytes:
     meta_bytes = json.dumps(meta, ensure_ascii=False).encode("utf-8")
     body = len(meta_bytes).to_bytes(4, "big") + meta_bytes + image_bytes
     return b"" + len(body).to_bytes(4, "big") + body
+
+def _build_binary_patch_frame(meta: dict, image_bytes: bytes) -> bytes:
+    meta_bytes = json.dumps(meta, ensure_ascii=False).encode("utf-8")
+    body = len(meta_bytes).to_bytes(4, "big") + meta_bytes + image_bytes
+    return b"\x05" + len(body).to_bytes(4, "big") + body
 
 _CROSS_PAGE_STITCH_MAX_PAGES = 3
 _CROSS_PAGE_STITCH_MAX_HEIGHT = 8000
@@ -847,11 +853,13 @@ class MangaShare:
         previous_runtime_result_root = getattr(self.manga, "_runtime_result_root", None)
         previous_verbose = getattr(self.manga, "verbose", False)
         previous_stream_callback = getattr(self.manga, "_stream_result_callback", None)
+        previous_patch_callback = getattr(self.manga, "_stream_patch_callback", None)
         previous_progress_callback = getattr(self.manga, "_stream_progress_callback", None)
         previous_batch_concurrent = getattr(self.manga, "batch_concurrent", False)
         task_id = str(payload.get("taskId") or "")[:160]
         run_id = str(payload.get("runId") or "")[:160]
         binary_results = bool(payload.get("binaryResults"))
+        stream_patches = bool(payload.get("streamPatches"))
         progress_sequence = 0
         progress_sequence_lock = Lock()
         try:
@@ -1088,7 +1096,58 @@ class MangaShare:
                             "stage": "stream-result",
                         })
 
+            def stream_patch(ctx, region_index: int, x: int, y: int, w: int, h: int, patch_rgb: np.ndarray):
+                if not stream_patches:
+                    return
+                meta = resolve_page(ctx)
+                if meta is None:
+                    return
+                sub_pages = meta.get("subPages") or [meta]
+                patch_img = Image.fromarray(patch_rgb.astype(np.uint8)) if isinstance(patch_rgb, np.ndarray) else patch_rgb
+                if patch_img.mode != "RGB":
+                    patch_img = patch_img.convert("RGB")
+                page_w = int(getattr(getattr(ctx, "img_rgb", None), "shape", [0, patch_img.width])[1] or patch_img.width)
+
+                for sub in sub_pages:
+                    sub_idx = sub["pageIndex"]
+                    if sub_idx in emitted_pages:
+                        continue
+                    sub_y0 = int(sub.get("y0", 0))
+                    sub_y1 = int(sub.get("y1", meta.get("totalHeight") or (y + h)))
+                    sub_h = max(1, sub_y1 - sub_y0)
+                    inter_y0 = max(y, sub_y0)
+                    inter_y1 = min(y + h, sub_y1)
+                    if inter_y1 - inter_y0 < 4:
+                        continue
+                    local_crop = patch_img.crop((0, inter_y0 - y, w, inter_y1 - y))
+                    buf = io.BytesIO()
+                    local_crop.save(buf, format="JPEG", quality=85)
+                    raw_patch = buf.getvalue()
+                    patch_meta = {
+                        "type": "patch",
+                        "taskId": task_folder,
+                        "pageIndex": sub_idx,
+                        "regionIndex": int(region_index),
+                        "x": int(x),
+                        "y": int(inter_y0 - sub_y0),
+                        "w": int(w),
+                        "h": int(inter_y1 - inter_y0),
+                        "pageWidth": page_w,
+                        "pageHeight": sub_h,
+                        "mimeType": "image/jpeg",
+                    }
+                    patch_frame = _build_binary_patch_frame(patch_meta, raw_patch)
+                    if get_ident() == stream_loop_thread:
+                        self.progress_queue.put_nowait(patch_frame)
+                    else:
+                        future = asyncio.run_coroutine_threadsafe(
+                            self.progress_queue.put(patch_frame),
+                            loop,
+                        )
+                        future.result()
+
             self.manga._stream_result_callback = stream_result
+            self.manga._stream_patch_callback = stream_patch if stream_patches else None
             self.manga._stream_progress_callback = stream_progress
             async def _prepare_entry(index: int, entry: object):
                 filename = FilePath(
@@ -1286,6 +1345,7 @@ class MangaShare:
         finally:
             self.manga.verbose = previous_verbose
             self.manga._stream_result_callback = previous_stream_callback
+            self.manga._stream_patch_callback = previous_patch_callback
             self.manga._stream_progress_callback = previous_progress_callback
             self.manga.batch_concurrent = previous_batch_concurrent
             self.manga._runtime_result_root = previous_runtime_result_root
@@ -1663,6 +1723,7 @@ class MangaShare:
                 "pageProgressVersion": PAGE_PROGRESS_VERSION,
                 "batchMultipartUpload": True,
                 "batchBinaryStreamVersion": BATCH_BINARY_STREAM_VERSION,
+                "batchPatchStreamVersion": BATCH_PATCH_STREAM_VERSION,
                 "pid": os.getpid(),
                 "host": self.host,
                 "port": self.port,
