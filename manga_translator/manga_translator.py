@@ -5016,6 +5016,21 @@ class MangaTranslator:
                             merged_ctx.high_quality_batch_data = hq_batch_data
                             logger.debug(f"[Batch] Prepared high_quality_batch_data for {len(hq_batch_data)} images")
                     
+                    if any(getattr(_c, "_on_stream_region_translated", None) is not None for _c, _ in batch):
+                        _region_stream_map = []
+                        for _c, _ in batch:
+                            for _r_idx, _reg in enumerate(_c.text_regions or []):
+                                _region_stream_map.append((_c, _r_idx))
+
+                        def _dispatch_merged_stream_region(global_idx: int, translated_text: str):
+                            if 0 <= global_idx < len(_region_stream_map):
+                                target_ctx, local_r_idx = _region_stream_map[global_idx]
+                                cb = getattr(target_ctx, "_on_stream_region_translated", None)
+                                if cb is not None:
+                                    cb(local_r_idx, translated_text)
+
+                        merged_ctx._on_stream_region_translated = _dispatch_merged_stream_region
+
                     translated_texts = await self._batch_translate_texts(
                         all_texts, 
                         sample_config, 
