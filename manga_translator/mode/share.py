@@ -19,6 +19,8 @@ from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Path, Request, Response
+import cv2
+import numpy as np
 from PIL import Image
 from starlette.responses import FileResponse, StreamingResponse
 
@@ -199,6 +201,191 @@ def _build_binary_result_frame(meta: dict, image_bytes: bytes) -> bytes:
     meta_bytes = json.dumps(meta, ensure_ascii=False).encode("utf-8")
     body = len(meta_bytes).to_bytes(4, "big") + meta_bytes + image_bytes
     return b"" + len(body).to_bytes(4, "big") + body
+
+_CROSS_PAGE_STITCH_MAX_PAGES = 3
+_CROSS_PAGE_STITCH_MAX_HEIGHT = 8000
+
+
+def _has_cross_page_bubble_seam(img_top: Image.Image, img_bot: Image.Image) -> bool:
+    """Detect whether a horizontal page cut slices through a speech bubble."""
+    if img_top.width != img_bot.width:
+        return False
+    w = img_top.width
+    h1, h2 = img_top.height, img_bot.height
+    if w < 100 or h1 < 40 or h2 < 40:
+        return False
+
+    band = min(40, h1, h2)
+    top_strip = np.asarray(img_top.crop((0, h1 - band, w, h1)).convert("L"), dtype=np.float32)
+    bot_strip = np.asarray(img_bot.crop((0, 0, w, band)).convert("L"), dtype=np.float32)
+
+    row_top = top_strip[-2:, :].mean(axis=0)
+    row_bot = bot_strip[:2, :].mean(axis=0)
+
+    if (float(row_top.max() - row_top.min()) < 15.0) and (float(row_bot.max() - row_bot.min()) < 15.0):
+        return False
+
+    bright_both = (row_top > 230.0) & (row_bot > 230.0)
+    bright_ratio = float(bright_both.mean())
+    if bright_ratio < 0.08 or bright_ratio > 0.92:
+        return False
+
+    kernel = np.ones((1, 25), dtype=np.uint8)
+    bridged_top = cv2.morphologyEx((row_top > 225.0).astype(np.uint8).reshape(1, -1), cv2.MORPH_CLOSE, kernel)[0] > 0
+    bridged_bot = cv2.morphologyEx((row_bot > 225.0).astype(np.uint8).reshape(1, -1), cv2.MORPH_CLOSE, kernel)[0] > 0
+    bubble_span = bridged_top & bridged_bot
+    span_ratio = float(bubble_span.mean())
+    if span_ratio < 0.12 or span_ratio > 0.95:
+        return False
+
+    diff_seam = float(np.abs(row_top - row_bot).mean())
+    if diff_seam >= 35.0:
+        return False
+
+    top_in = top_strip[:, bubble_span]
+    bot_in = bot_strip[:, bubble_span]
+    bright_in_band = float(((top_in > 220.0).mean() + (bot_in > 220.0).mean()) * 0.5)
+    dark_in_top = float((top_in < 150.0).mean())
+    dark_in_bot = float((bot_in < 150.0).mean())
+    return (bright_in_band > 0.65) and (dark_in_top > 0.005 or dark_in_bot > 0.005)
+
+
+def _group_and_stitch_batch_items(ok_items: list[dict], temp_root: FilePath) -> list[dict]:
+    """Group consecutive pages sliced across a speech bubble into temporary stitched pages."""
+    if len(ok_items) <= 1:
+        return [
+            {
+                "image": item["image"],
+                "input_path": item["input_path"],
+                "total_height": item["image"].height,
+                "stitched": False,
+                "sub_pages": [{
+                    "pageIndex": item["pageIndex"],
+                    "filename": item["filename"],
+                    "imageUrl": item["imageUrl"],
+                    "y0": 0,
+                    "y1": item["image"].height,
+                }],
+            }
+            for item in ok_items
+        ]
+
+    groups: list[list[dict]] = []
+    cur_group = [ok_items[0]]
+    cur_height = ok_items[0]["image"].height
+
+    for nxt in ok_items[1:]:
+        prev = cur_group[-1]
+        consecutive = (nxt["pageIndex"] == prev["pageIndex"] + 1)
+        fits_limits = (
+            len(cur_group) < _CROSS_PAGE_STITCH_MAX_PAGES
+            and (cur_height + nxt["image"].height) <= _CROSS_PAGE_STITCH_MAX_HEIGHT
+        )
+        if consecutive and fits_limits and _has_cross_page_bubble_seam(prev["image"], nxt["image"]):
+            cur_group.append(nxt)
+            cur_height += nxt["image"].height
+        else:
+            groups.append(cur_group)
+            cur_group = [nxt]
+            cur_height = nxt["image"].height
+    groups.append(cur_group)
+
+    units: list[dict] = []
+    stitch_dir = temp_root / "stitched"
+    for grp in groups:
+        if len(grp) == 1:
+            item = grp[0]
+            units.append({
+                "image": item["image"],
+                "input_path": item["input_path"],
+                "total_height": item["image"].height,
+                "stitched": False,
+                "sub_pages": [{
+                    "pageIndex": item["pageIndex"],
+                    "filename": item["filename"],
+                    "imageUrl": item["imageUrl"],
+                    "y0": 0,
+                    "y1": item["image"].height,
+                }],
+            })
+            continue
+
+        stitch_dir.mkdir(parents=True, exist_ok=True)
+        w = grp[0]["image"].width
+        total_h = sum(it["image"].height for it in grp)
+        stitched = Image.new("RGB", (w, total_h))
+        sub_pages = []
+        y = 0
+        for it in grp:
+            part = it["image"] if it["image"].mode == "RGB" else it["image"].convert("RGB")
+            stitched.paste(part, (0, y))
+            sub_pages.append({
+                "pageIndex": it["pageIndex"],
+                "filename": it["filename"],
+                "imageUrl": it["imageUrl"],
+                "y0": y,
+                "y1": y + part.height,
+            })
+            y += part.height
+
+        first_idx = grp[0]["pageIndex"]
+        last_idx = grp[-1]["pageIndex"]
+        stitch_path = stitch_dir / f"stitch_{first_idx:04d}_{last_idx:04d}.bmp"
+        stitched.save(stitch_path, format="BMP")
+        stitched.name = str(stitch_path)
+        print(
+            f"[CROSS-PAGE STITCH] Stitched pages {first_idx + 1}-{last_idx + 1} "
+            f"({w}x{total_h}) to preserve seam-crossing speech bubble",
+            flush=True,
+        )
+        units.append({
+            "image": stitched,
+            "input_path": stitch_path,
+            "total_height": total_h,
+            "stitched": True,
+            "sub_pages": sub_pages,
+        })
+    return units
+
+
+def _save_cropped_subpage(
+    stitched_img: Image.Image,
+    sub: dict,
+    total_input_height: int,
+    translated_root: FilePath,
+    save_info: dict | None = None,
+) -> tuple[FilePath, bytes, str]:
+    scale_y = stitched_img.height / float(max(1, total_input_height))
+    y0 = max(0, min(stitched_img.height - 1, int(round(sub["y0"] * scale_y))))
+    y1 = max(y0 + 1, min(stitched_img.height, int(round(sub["y1"] * scale_y))))
+    cropped = stitched_img.crop((0, y0, stitched_img.width, y1))
+
+    fmt = str((save_info or {}).get("format") or "jpg").strip().lower()
+    quality = (save_info or {}).get("save_quality")
+    try:
+        quality_int = max(50, min(100, int(quality))) if quality is not None else 90
+    except (TypeError, ValueError):
+        quality_int = 90
+
+    stem = FilePath(sub["filename"]).stem or f"page-{sub['pageIndex'] + 1}"
+    buf = io.BytesIO()
+    if fmt in ("jpg", "jpeg"):
+        out_img = cropped if cropped.mode in ("RGB", "L") else cropped.convert("RGB")
+        out_img.save(buf, format="JPEG", quality=quality_int)
+        ext, mime = ".jpg", "image/jpeg"
+    elif fmt == "webp":
+        out_img = cropped if cropped.mode in ("RGB", "RGBA", "L") else cropped.convert("RGB")
+        out_img.save(buf, format="WEBP", quality=quality_int)
+        ext, mime = ".webp", "image/webp"
+    else:
+        cropped.save(buf, format="PNG")
+        ext, mime = ".png", "image/png"
+
+    raw_bytes = buf.getvalue()
+    out_path = translated_root / f"{stem}{ext}"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(raw_bytes)
+    return out_path, raw_bytes, mime
 
 
 def _decode_attributes(method_name: str, payload: dict) -> dict:
@@ -740,13 +927,14 @@ class MangaShare:
                     meta = candidates[0] if candidates else None
                 if meta is None:
                     return
-                emit_page_progress(
-                    meta["pageIndex"],
-                    progress.get("stage", ""),
-                    progress.get("state", ""),
-                    progress.get("detail", ""),
-                    progress.get("error", ""),
-                )
+                for sub in meta.get("subPages") or [meta]:
+                    emit_page_progress(
+                        sub["pageIndex"],
+                        progress.get("stage", ""),
+                        progress.get("state", ""),
+                        progress.get("detail", ""),
+                        progress.get("error", ""),
+                    )
 
             def resolve_page(ctx):
                 image_name = str(getattr(ctx, "image_name", "") or "")
@@ -761,87 +949,144 @@ class MangaShare:
                     meta = next((item for item in candidates if item["pageIndex"] not in emitted_pages), None)
                 return meta
 
+            def _send_result_payload(page_index: int, filename: str, result_mime: str, result_bytes: bytes):
+                if binary_results:
+                    binary_frame = _build_binary_result_frame(
+                        {
+                            "type": "result",
+                            "taskId": task_folder,
+                            "pageIndex": page_index,
+                            "filename": filename,
+                            "mimeType": result_mime,
+                        },
+                        result_bytes,
+                    )
+                    if get_ident() == stream_loop_thread:
+                        self.progress_queue.put_nowait(binary_frame)
+                    else:
+                        future = asyncio.run_coroutine_threadsafe(
+                            self.progress_queue.put(binary_frame),
+                            loop,
+                        )
+                        future.result()
+                else:
+                    put_frame_from_worker(0, {
+                        "type": "result",
+                        "taskId": task_folder,
+                        "pageIndex": page_index,
+                        "filename": filename,
+                        "mimeType": result_mime,
+                        "data": base64.b64encode(result_bytes).decode("ascii"),
+                    })
+
             def stream_result(ctx):
                 meta = resolve_page(ctx)
                 if meta is None:
                     return
-                page_index = meta["pageIndex"]
-                emitted_pages.add(page_index)
+                sub_pages = meta.get("subPages") or [meta]
+                for sub in sub_pages:
+                    emitted_pages.add(sub["pageIndex"])
+
                 error_message = getattr(ctx, "translation_error", None) or getattr(ctx, "error", None)
                 if error_message:
-                    emit_page_progress(page_index, "result", "error", "backend-result", str(error_message))
-                    put_frame_from_worker(0, {
-                        "type": "error",
-                        "taskId": task_folder,
-                        "pageIndex": page_index,
-                        "filename": meta["filename"],
-                        "error": str(error_message),
-                    })
-                    return
-                if getattr(ctx, "result", None) is None:
-                    emit_page_progress(page_index, "result", "error", "empty-result", "翻译后端没有返回结果图片")
-                    put_frame_from_worker(0, {
-                        "type": "error",
-                        "taskId": task_folder,
-                        "pageIndex": page_index,
-                        "filename": meta["filename"],
-                        "error": "翻译后端没有返回结果图片",
-                    })
+                    for sub in sub_pages:
+                        emit_page_progress(sub["pageIndex"], "result", "error", "backend-result", str(error_message))
+                        put_frame_from_worker(0, {
+                            "type": "error",
+                            "taskId": task_folder,
+                            "pageIndex": sub["pageIndex"],
+                            "filename": sub["filename"],
+                            "error": str(error_message),
+                        })
                     return
 
-                try:
-                    result_path = FilePath(str(
-                        getattr(ctx, "output_path", "") or translated_root / meta["filename"]
-                    ))
-                    result_bytes, result_mime = _encode_stream_result_image(ctx, result_path, self.save_info)
-                    emit_page_progress(page_index, "result", "running", "delivering")
-                    _write_task_manifest_result(
-                        payload.get("taskId", ""),
-                        page_index,
-                        output_folder=output_path,
-                        result_path=result_path,
-                        source_url=source_url,
-                        image_url=meta["imageUrl"],
-                        filename=meta["filename"],
-                    )
-                    if binary_results:
-                        binary_frame = _build_binary_result_frame(
-                            {
-                                "type": "result",
-                                "taskId": task_folder,
-                                "pageIndex": page_index,
-                                "filename": meta["filename"],
-                                "mimeType": result_mime,
-                            },
-                            result_bytes,
-                        )
-                        if get_ident() == stream_loop_thread:
-                            self.progress_queue.put_nowait(binary_frame)
-                        else:
-                            future = asyncio.run_coroutine_threadsafe(
-                                self.progress_queue.put(binary_frame),
-                                loop,
-                            )
-                            future.result()
-                    else:
+                stitched_output_path = FilePath(str(
+                    getattr(ctx, "output_path", "") or translated_root / meta["filename"]
+                ))
+                ctx_result_img = getattr(ctx, "result", None)
+                if ctx_result_img is None and not stitched_output_path.is_file():
+                    for sub in sub_pages:
+                        emit_page_progress(sub["pageIndex"], "result", "error", "empty-result", "后端没有返回结果图片")
                         put_frame_from_worker(0, {
-                            "type": "result",
+                            "type": "error",
+                            "taskId": task_folder,
+                            "pageIndex": sub["pageIndex"],
+                            "filename": sub["filename"],
+                            "error": "后端没有返回结果图片",
+                        })
+                    return
+
+                if not meta.get("stitched"):
+                    page_index = meta["pageIndex"]
+                    try:
+                        result_bytes, result_mime = _encode_stream_result_image(ctx, stitched_output_path, self.save_info)
+                        emit_page_progress(page_index, "result", "running", "delivering")
+                        _write_task_manifest_result(
+                            payload.get("taskId", ""),
+                            page_index,
+                            output_folder=output_path,
+                            result_path=stitched_output_path,
+                            source_url=source_url,
+                            image_url=meta["imageUrl"],
+                            filename=meta["filename"],
+                        )
+                        _send_result_payload(page_index, meta["filename"], result_mime, result_bytes)
+                    except Exception as error:
+                        emit_page_progress(page_index, "result", "error", "stream-result", str(error))
+                        put_frame_from_worker(0, {
+                            "type": "error",
                             "taskId": task_folder,
                             "pageIndex": page_index,
                             "filename": meta["filename"],
-                            "mimeType": result_mime,
-                            "data": base64.b64encode(result_bytes).decode("ascii"),
+                            "error": str(error),
+                            "stage": "stream-result",
                         })
+                    return
+
+                try:
+                    if isinstance(ctx_result_img, Image.Image):
+                        stitched_img = ctx_result_img
+                    else:
+                        with Image.open(stitched_output_path) as loaded:
+                            loaded.load()
+                            stitched_img = loaded.copy()
+
+                    total_input_h = int(meta.get("totalHeight") or stitched_img.height)
+                    for sub in sub_pages:
+                        sub_idx = sub["pageIndex"]
+                        sub_path, sub_bytes, sub_mime = _save_cropped_subpage(
+                            stitched_img,
+                            sub,
+                            total_input_h,
+                            translated_root,
+                            self.save_info,
+                        )
+                        emit_page_progress(sub_idx, "result", "running", "delivering")
+                        _write_task_manifest_result(
+                            payload.get("taskId", ""),
+                            sub_idx,
+                            output_folder=output_path,
+                            result_path=sub_path,
+                            source_url=source_url,
+                            image_url=sub["imageUrl"],
+                            filename=sub["filename"],
+                        )
+                        _send_result_payload(sub_idx, sub["filename"], sub_mime, sub_bytes)
+
+                    if stitched_output_path.is_file() and stitched_output_path.name.startswith("stitch_"):
+                        with suppress(OSError):
+                            stitched_output_path.unlink()
                 except Exception as error:
-                    emit_page_progress(page_index, "result", "error", "stream-result", str(error))
-                    put_frame_from_worker(0, {
-                        "type": "error",
-                        "taskId": task_folder,
-                        "pageIndex": page_index,
-                        "filename": meta["filename"],
-                        "error": str(error),
-                        "stage": "stream-result",
-                    })
+                    for sub in sub_pages:
+                        emit_page_progress(sub["pageIndex"], "result", "error", "stream-result", str(error))
+                        put_frame_from_worker(0, {
+                            "type": "error",
+                            "taskId": task_folder,
+                            "pageIndex": sub["pageIndex"],
+                            "filename": sub["filename"],
+                            "error": str(error),
+                            "stage": "stream-result",
+                        })
 
             self.manga._stream_result_callback = stream_result
             self.manga._stream_progress_callback = stream_progress
@@ -906,6 +1151,7 @@ class MangaShare:
             prepared_entries = await asyncio.gather(
                 *(_prepare_entry(index, entry) for index, entry in enumerate(entries))
             )
+            ok_prepared_items = []
             for item in prepared_entries:
                 page_index = item["pageIndex"]
                 filename = item["filename"]
@@ -937,18 +1183,27 @@ class MangaShare:
                         "stage": "decode",
                     })
                     continue
+                ok_prepared_items.append(item)
 
-                image = item["image"]
-                input_path = item["input_path"]
+            stitched_units = await asyncio.to_thread(_group_and_stitch_batch_items, ok_prepared_items, temp_root)
+            for unit in stitched_units:
+                image = unit["image"]
+                input_path = unit["input_path"]
+                sub_pages = unit["sub_pages"]
+                primary = sub_pages[0]
                 meta = {
-                    "pageIndex": page_index,
-                    "filename": filename,
-                    "imageUrl": item["imageUrl"],
+                    "pageIndex": primary["pageIndex"],
+                    "filename": input_path.name if unit["stitched"] else primary["filename"],
+                    "imageUrl": primary["imageUrl"],
+                    "stitched": unit["stitched"],
+                    "totalHeight": unit["total_height"],
+                    "subPages": sub_pages,
                 }
                 page_by_input_path[str(input_path.resolve())] = meta
-                page_by_basename.setdefault(filename, []).append(meta)
+                page_by_basename.setdefault(meta["filename"], []).append(meta)
                 images_with_configs.append((image, self.desktop_config))
-                emit_page_progress(page_index, "prepare", "done", "received")
+                for sub in sub_pages:
+                    emit_page_progress(sub["pageIndex"], "prepare", "done", "received")
 
             save_info = dict(self.save_info)
             save_info["output_folder"] = str(translated_root)
@@ -981,27 +1236,32 @@ class MangaShare:
             # those page slots so the browser can finish the current batch.
             for ctx in contexts:
                 meta = resolve_page(ctx)
-                if meta is None or meta["pageIndex"] in emitted_pages:
+                if meta is None:
                     continue
-                emitted_pages.add(meta["pageIndex"])
-                _write_task_manifest_result(
-                    payload.get("taskId", ""),
-                    meta["pageIndex"],
-                    output_folder=output_path,
-                    result_path=FilePath(str(
-                        getattr(ctx, "output_path", "") or translated_root / meta["filename"]
-                    )),
-                    source_url=source_url,
-                    image_url=meta["imageUrl"],
-                    filename=meta["filename"],
-                )
-                put_frame_from_worker(0, {
-                    "type": "skipped",
-                    "taskId": task_folder,
-                    "pageIndex": meta["pageIndex"],
-                    "filename": meta["filename"],
-                    "error": getattr(ctx, "skip_message", "输出文件已存在"),
-                })
+                sub_pages = meta.get("subPages") or [meta]
+                pending_subs = [sub for sub in sub_pages if sub["pageIndex"] not in emitted_pages]
+                if not pending_subs:
+                    continue
+                for sub in pending_subs:
+                    emitted_pages.add(sub["pageIndex"])
+                    _write_task_manifest_result(
+                        payload.get("taskId", ""),
+                        sub["pageIndex"],
+                        output_folder=output_path,
+                        result_path=FilePath(str(
+                            getattr(ctx, "output_path", "") or translated_root / sub["filename"]
+                        )),
+                        source_url=source_url,
+                        image_url=sub["imageUrl"],
+                        filename=sub["filename"],
+                    )
+                    put_frame_from_worker(0, {
+                        "type": "skipped",
+                        "taskId": task_folder,
+                        "pageIndex": sub["pageIndex"],
+                        "filename": sub["filename"],
+                        "error": getattr(ctx, "skip_message", "输出文件已存在"),
+                    })
 
             done_payload = {
                 "type": "done",
