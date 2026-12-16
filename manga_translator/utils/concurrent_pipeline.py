@@ -702,11 +702,11 @@ class ConcurrentPipeline:
             self._check_cancelled_or_raise("翻译", f"批量翻译 {len(batch)} 张图片")
             # 直接调用翻译（已经在独立线程的事件循环中）
             has_patch_cb = getattr(self.translator, "_stream_patch_callback", None) is not None
-            if has_patch_cb and len(batch) == 1:
-                _pctx, _pcfg = batch[0]
-                _pctx._on_stream_region_translated = (
-                    lambda r_idx, r_txt, c=_pctx, cfg=_pcfg: self._schedule_stream_patch(c, cfg, r_idx, r_txt)
-                )
+            if has_patch_cb:
+                for _pctx, _pcfg in batch:
+                    _pctx._on_stream_region_translated = (
+                        lambda r_idx, r_txt, c=_pctx, cfg=_pcfg: self._schedule_stream_patch(c, cfg, r_idx, r_txt)
+                    )
             try:
                 translated_batch = await self.translator._batch_translate_contexts(batch, len(batch))
             finally:
