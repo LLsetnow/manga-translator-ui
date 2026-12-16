@@ -626,7 +626,8 @@ class ConcurrentPipeline:
                 crop_base = crop_orig.copy()
                 ch, cw = crop_base.shape[:2]
                 mask = np.zeros((ch, cw), dtype=np.uint8)
-                for line in getattr(region_src, "lines", []) or []:
+                raw_src_lines = getattr(region_src, "lines", None)
+                for line in ([] if raw_src_lines is None else raw_src_lines):
                     pts = np.asarray(line, dtype=np.int32).copy()
                     pts[:, 0] = np.clip(pts[:, 0] - cx1, 0, cw - 1)
                     pts[:, 1] = np.clip(pts[:, 1] - cy1, 0, ch - 1)
@@ -649,12 +650,13 @@ class ConcurrentPipeline:
             if not getattr(region_copy, "font_family", ""):
                 region_copy.font_family = config.render.font_family or getattr(self.translator, "font_family", "") or ""
             shifted_lines = []
-            for line in getattr(region_copy, "lines", []) or []:
+            raw_copy_lines = getattr(region_copy, "lines", None)
+            for line in ([] if raw_copy_lines is None else raw_copy_lines):
                 arr = np.asarray(line, dtype=np.float32).copy()
                 arr[:, 0] -= cx1
                 arr[:, 1] -= cy1
                 shifted_lines.append(arr.astype(np.int32))
-            region_copy.lines = np.array(shifted_lines, dtype=np.int32) if shifted_lines else shifted_lines
+            region_copy.lines = np.array(shifted_lines, dtype=np.int32) if len(shifted_lines) > 0 else np.empty((0, 4, 2), dtype=np.int32)
             for attr in ("_min_rect", "_xyxy", "_xywh", "_center"):
                 if hasattr(region_copy, attr):
                     try:
