@@ -9,10 +9,15 @@ from manga_translator.translators.common import _OpenAIResponse
 from manga_translator.translators.openai import OpenAITranslator, _numbered_translations
 
 
-def test_retry_only_missing_ids_and_restore_input_order(monkeypatch):
+@pytest.mark.parametrize("base_url,model", [
+    ("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-flash"),
+    ("https://api.deepseek.com", "deepseek-flash"),
+])
+def test_retry_only_missing_ids_and_restore_input_order(monkeypatch, base_url, model):
     translator = OpenAITranslator()
-    translator.base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-    translator.model = "qwen-flash"
+    translator.base_url = base_url
+    translator.model = model
+    translator._thinking_level = "off"
     translator._enable_streaming = False
     translator.attempts = 2
     translator._reset_global_attempt_count()
@@ -31,7 +36,13 @@ def test_retry_only_missing_ids_and_restore_input_order(monkeypatch):
     assert result == ["你好", "谢谢", "再见"]
     assert len(calls) == 2
     assert calls[0]["messages"][0] == calls[1]["messages"][0]
-    assert calls[0]["enable_thinking"] is False
+    assert calls[0]["response_format"] == {"type": "json_object"}
+    if model == "deepseek-flash":
+        assert calls[0]["thinking"] == {"type": "disabled"}
+        assert "enable_thinking" not in calls[0]
+    else:
+        assert calls[0]["enable_thinking"] is False
+        assert "thinking" not in calls[0]
     retry = calls[1]["messages"][-1]["content"]
     assert "Thanks" in retry and "Hello" not in retry and "Goodbye" not in retry
 
