@@ -46,3 +46,30 @@ def test_legacy_persistent_config_apply_still_writes_by_default(tmp_path, monkey
 
     assert changed is True
     assert json.loads(config_path.read_text(encoding="utf-8")) == plugin_config
+
+
+def test_shared_profile_survives_legacy_client_without_exposing_key(tmp_path, monkeypatch):
+    service, config_path = _service(tmp_path, monkeypatch)
+    service._profile = {
+        "model": "qwen-flash",
+        "api_base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "api_key": "test-only-server-key",
+        "cli": {"batch_size": 2},
+    }
+    cached = {
+        "translator": {"user_api_base": "http://localhost:15004/v1", "user_api_model": "manga-qwen",
+                       "user_api_key": "local", "target_lang": "CHS"},
+        "cli": {"batch_size": 1},
+    }
+    assert asyncio.run(service.apply_runtime_config(cached))
+    public = json.loads(config_path.read_text(encoding="utf-8"))
+    assert public == service.config_document
+    assert public["translator"]["user_api_model"] == "qwen-flash"
+    assert public["translator"]["user_api_base"] == service._profile["api_base"]
+    assert public["translator"]["target_lang"] == "CHS"
+    assert public["translator"]["user_api_key"] is None
+    assert public["cli"]["batch_size"] == 2
+    assert "test-only-server-key" not in json.dumps(public)
+    assert service.manga["params"]["translator"]["translator"]["user_api_key"] == "test-only-server-key"
+    assert not asyncio.run(service.apply_runtime_config(cached, persist=False))
+    assert cached["translator"]["user_api_key"] == "local"

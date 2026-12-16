@@ -1218,7 +1218,8 @@ class ConcurrentPipeline:
             # 等待所有线程完成（在外部循环中检查以便响应取消）
             last_rendered = 0
             while True:
-                done, not_done = wait(futures, timeout=0.5)
+                # Progress callbacks may wait for this event loop to enqueue a frame.
+                done, not_done = await asyncio.to_thread(wait, futures, timeout=0.5)
                 
                 # ✅ 刷新子线程的状态日志到主线程
                 self._flush_status_to_logger()
@@ -1245,13 +1246,11 @@ class ConcurrentPipeline:
                 for f in done:
                     if f.exception():
                         raise f.exception()
-                # 让出控制权，检查取消
-                await asyncio.sleep(0)
                 
         except PipelineAbortError as e:
             logger.info(f"[并发流水线] 因内部停止信号结束等待: {e}")
             self.stop_workers = True
-            done, not_done = wait(futures, timeout=10.0)
+            done, not_done = await asyncio.to_thread(wait, futures, timeout=10.0)
             self._flush_status_to_logger()
             if not_done:
                 thread_names = []
@@ -1267,7 +1266,7 @@ class ConcurrentPipeline:
             self.stop_workers = True
             # 等待所有线程停止（最多等待10秒）
             logger.info("[并发流水线] 等待所有线程停止...")
-            done, not_done = wait(futures, timeout=10.0)
+            done, not_done = await asyncio.to_thread(wait, futures, timeout=10.0)
             self._flush_status_to_logger()
             if not_done:
                 # 显示哪些线程没有停止

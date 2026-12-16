@@ -300,10 +300,18 @@ def _write_task_manifest_result(
 
 
 class MangaShare:
+    _profile = None
+
     def __init__(self, params: dict = None):
         params = params or {}
-        self.config_document = _read_desktop_config()
-        self.desktop_config, translator_params, self.save_info = _load_desktop_config(self.config_document)
+        profile_path = os.environ.get("MANGA_SHARED_PROFILE")
+        if profile_path:
+            self._profile = json.loads(FilePath(profile_path).read_text(encoding="utf-8-sig"))
+            for field in ("api_base", "model", "api_key"):
+                if not str(self._profile.get(field) or "").strip():
+                    raise ValueError(f"Missing shared translation profile field {field}")
+        self.config_document = self._apply_profile(_read_desktop_config())
+        self.desktop_config, translator_params, self.save_info = self._load_config(self.config_document)
         self.config_revision = _config_revision(self.config_document)
         self.manga = MangaTranslator(translator_params)
         self.host = params.get('host', '127.0.0.1')
@@ -325,6 +333,37 @@ class MangaShare:
         self._active_job_started_at = None
 
         self._register_progress_hook()
+
+    def _apply_profile(self, document: dict) -> dict:
+        """Keep the host's text service and pipeline settings across cached browser configs."""
+        if self._profile is None:
+            return document
+        translator = document.get("translator") or {}
+        cli = document.get("cli") or {}
+        if not isinstance(translator, dict) or not isinstance(cli, dict):
+            raise HTTPException(status_code=422, detail="Invalid shared translation settings")
+        return {
+            **document,
+            "translator": {
+                **translator,
+                "translator": "openai",
+                "user_api_base": self._profile["api_base"],
+                "user_api_model": self._profile["model"],
+                "user_api_key": None,
+                "thinking_level": "off",
+            },
+            "cli": {**cli, **self._profile.get("cli", {})},
+        }
+
+    def _load_config(self, document: dict):
+        # Only the runtime gets the key. GET /config, revisions and persisted
+        # documents contain the public model settings.
+        if self._profile is not None:
+            document = {
+                **document,
+                "translator": {**document["translator"], "user_api_key": self._profile["api_key"]},
+            }
+        return _load_desktop_config(document)
 
     def _register_progress_hook(self) -> None:
         """Route core progress messages to the currently active HTTP stream."""
@@ -947,8 +986,8 @@ class MangaShare:
 
     async def reload_runtime_config(self) -> None:
         """Reload the desktop configuration before a new client task."""
-        raw_config = _read_desktop_config()
-        desktop_config, translator_params, save_info = _load_desktop_config(raw_config)
+        raw_config = self._apply_profile(_read_desktop_config())
+        desktop_config, translator_params, save_info = self._load_config(raw_config)
         self.config_document = raw_config
         self.config_revision = _config_revision(raw_config)
         self.desktop_config = desktop_config
@@ -959,6 +998,7 @@ class MangaShare:
 
     async def apply_runtime_config(self, raw_config: dict, *, persist: bool = True) -> bool:
         """Validate and apply a browser-selected Manga Translator config."""
+        raw_config = self._apply_profile(raw_config)
         try:
             desktop_ui_path = str(PROJECT_ROOT / "desktop_qt_ui")
             if desktop_ui_path not in sys.path:
@@ -966,7 +1006,7 @@ class MangaShare:
             from core.config_models import AppSettings
 
             AppSettings.model_validate(raw_config)
-            desktop_config, translator_params, save_info = _load_desktop_config(raw_config)
+            desktop_config, translator_params, save_info = self._load_config(raw_config)
         except Exception as exc:
             raise HTTPException(
                 status_code=422,
@@ -1216,7 +1256,7 @@ class MangaShare:
                 raise HTTPException(status_code=422, detail="配置必须是 JSON 对象")
             persist = payload.get("persist", True) is not False
 
-            requested_revision = _config_revision(raw_config)
+            requested_revision = _config_revision(self._apply_profile(raw_config))
             # The browser reapplies its session config before each batch. If
             # the shared runtime already has that exact config, acknowledge it
             # without queuing behind an active translation job.
