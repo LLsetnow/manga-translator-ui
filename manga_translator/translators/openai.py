@@ -270,11 +270,16 @@ class OpenAITranslator(CommonTranslator):
         """构建用户提示词（纯文本版）- 使用 JSON 格式以配合 HQ Prompt"""
         return self._build_user_prompt_for_texts(texts, ctx, "", retry_attempt=retry_attempt, retry_reason=retry_reason)
 
-    def _uses_dashscope_flash(self):
-        return self.model == "qwen-flash" and urlsplit(self.base_url).hostname == "dashscope.aliyuncs.com"
+    def _uses_deepseek_flash(self):
+        return self.model == "deepseek-flash" and urlsplit(self.base_url).hostname == "api.deepseek.com"
+
+    def _uses_numbered_output(self):
+        return self._uses_deepseek_flash() or (
+            self.model == "qwen-flash" and urlsplit(self.base_url).hostname == "dashscope.aliyuncs.com"
+        )
 
     def _build_system_prompt_without_glossary(self, prompt_prefix, base_prompt, target_lang_full):
-        if not self._uses_dashscope_flash():
+        if not self._uses_numbered_output():
             return super()._build_system_prompt_without_glossary(prompt_prefix, base_prompt, target_lang_full)
         return (
             f"{prompt_prefix}{base_prompt}\n\n"
@@ -334,8 +339,8 @@ class OpenAITranslator(CommonTranslator):
             
             extract_glossary = bool(_custom_prompt_json) and config_extract
 
-            numbered = self._uses_dashscope_flash() and not extract_glossary
-            # Keep the system prefix stable for DashScope. Only the user turn
+            numbered = self._uses_numbered_output() and not extract_glossary
+            # Keep the system prefix stable. Only the user turn
             # needs to describe missing regions on a retry.
             system_prompt = self._get_system_prompt(
                 _source_lang, _target_lang, custom_prompt_json=_custom_prompt_json,
@@ -376,7 +381,12 @@ class OpenAITranslator(CommonTranslator):
                 if self.max_tokens is not None:
                     api_params["max_tokens"] = self.max_tokens
                 if numbered:
-                    api_params.update(enable_thinking=False, response_format={"type": "json_object"})
+                    api_params["response_format"] = {"type": "json_object"}
+                if self._uses_deepseek_flash():
+                    if self._thinking_level == "off":
+                        api_params["thinking"] = {"type": "disabled"}
+                elif numbered:
+                    api_params["enable_thinking"] = False
                 
                 def _extract_openai_stream_text(chunk):
                     if not (hasattr(chunk, 'choices') and chunk.choices):

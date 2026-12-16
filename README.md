@@ -205,7 +205,7 @@ uv run --no-sync python -m manga_translator --help
 
 如需由主机管理文字翻译，可在启动 `shared` 前将 `MANGA_SHARED_PROFILE` 设为主机私有 JSON 文件的绝对路径。文件包含 `api_base`、`model`、`api_key` 和可选的 `cli` 对象。请限制文件的读取权限，并将密钥保存在版本控制范围外。更改文件后重启服务。
 
-例如，百炼北京地域可使用 `https://dashscope.aliyuncs.com/compatible-mode/v1` 和 `qwen-flash`。`cli` 中可以指定 `batch_size`、`context_size` 和 `max_workers`。主机指定的字段优先于扩展缓存，目标语言、排版等其他选项仍由客户端控制。密钥只在运行时注入，配置接口返回的 `user_api_key` 为空。
+DeepSeek 官方接口可使用 `https://api.deepseek.com` 和 `deepseek-flash`，百炼北京地域可使用 `https://dashscope.aliyuncs.com/compatible-mode/v1` 和 `qwen-flash`。`cli` 中可以指定 `batch_size`、`context_size` 和 `max_workers`。主机指定的字段优先于扩展缓存，目标语言、排版等其他选项仍由客户端控制。密钥只在运行时注入，配置接口返回的 `user_api_key` 为空。
 
 📖 想了解命令行参数？[查看命令结构与参数](https://hgmzhn.github.io/manga-translator-ui/zh/cli/command-structure)
 
