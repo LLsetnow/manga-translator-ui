@@ -36,6 +36,26 @@ def test_concurrent_pipeline_reports_render_progress():
     assert translator.progress_events == ["batch:1:1:1:0:0"]
 
 
+def test_worker_can_deliver_progress_while_pipeline_waits():
+    async def run():
+        pipeline = ConcurrentPipeline(_ProgressTranslator(), batch_size=1)
+        pipeline._detection_ocr_thread = lambda *_args: None
+        pipeline._translation_thread = lambda: None
+        pipeline._inpaint_thread = lambda: None
+        loop = asyncio.get_running_loop()
+        queue = asyncio.Queue()
+
+        def render():
+            for i in range(4):
+                asyncio.run_coroutine_threadsafe(queue.put(i), loop).result(timeout=1)
+
+        pipeline._render_thread = render
+        await pipeline.process_batch(["page.png"], [None])
+        assert [queue.get_nowait() for _ in range(4)] == list(range(4))
+
+    asyncio.run(run())
+
+
 
 def test_concurrent_pipeline_emits_page_stage_progress_and_isolates_callback_errors():
     translator = _ProgressTranslator()

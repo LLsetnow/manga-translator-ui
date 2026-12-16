@@ -1,9 +1,9 @@
 import asyncio
+import json
 import os
 import re
-
-# import json
 from typing import Any, Dict, List
+from urllib.parse import urlsplit
 
 # import openai
 from ..api_request_params import merge_openai_chat_request_params
@@ -23,6 +23,27 @@ from .keys import OPENAI_API_KEY
 
 # 浏览器身份由 curl_cffi 的 impersonate 配置生成；这里只保留业务请求头。
 BROWSER_HEADERS = OPENAI_CURL_HEADERS
+
+
+def _numbered_translations(result_text: str, requested_ids: list[int]) -> dict[int, str]:
+    """Accept only unambiguous region IDs when merging responses across attempts."""
+    payload = json.loads(result_text)
+    items = payload.get("translations") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        raise ValueError("Missing translations array")
+    remaining = set(requested_ids)
+    results = {}
+    for item in items:
+        if not isinstance(item, dict) or not str(item.get("id")).isdecimal():
+            raise ValueError("Invalid translation ID")
+        index = int(item["id"])
+        if index not in remaining:
+            raise ValueError("Unexpected or duplicate translation ID")
+        remaining.remove(index)
+        text = item.get("translation")
+        if isinstance(text, str) and text.strip():
+            results[index] = text
+    return results
 
 
 class OpenAITranslator(CommonTranslator):
@@ -249,6 +270,19 @@ class OpenAITranslator(CommonTranslator):
         """构建用户提示词（纯文本版）- 使用 JSON 格式以配合 HQ Prompt"""
         return self._build_user_prompt_for_texts(texts, ctx, "", retry_attempt=retry_attempt, retry_reason=retry_reason)
 
+    def _uses_dashscope_flash(self):
+        return self.model == "qwen-flash" and urlsplit(self.base_url).hostname == "dashscope.aliyuncs.com"
+
+    def _build_system_prompt_without_glossary(self, prompt_prefix, base_prompt, target_lang_full):
+        if not self._uses_dashscope_flash():
+            return super()._build_system_prompt_without_glossary(prompt_prefix, base_prompt, target_lang_full)
+        return (
+            f"{prompt_prefix}{base_prompt}\n\n"
+            'Return a JSON object {"translations":[{"id":1,"translation":"..."}]}. '
+            f"Translate into {target_lang_full}. Use each supplied ID exactly once in input order. "
+            "Keep the original IDs even when nonconsecutive. Include only translated text in translation."
+        )
+
     def _get_system_prompt(self, source_lang: str, target_lang: str, custom_prompt_json: Dict[str, Any] = None, line_break_prompt_json: Dict[str, Any] = None, retry_attempt: int = 0, retry_reason: str = "", extract_glossary: bool = False) -> str:
         """获取完整的系统提示词"""
         return self._build_system_prompt(source_lang, target_lang, custom_prompt_json=custom_prompt_json, line_break_prompt_json=line_break_prompt_json, retry_attempt=retry_attempt, retry_reason=retry_reason, extract_glossary=extract_glossary)
@@ -277,6 +311,7 @@ class OpenAITranslator(CommonTranslator):
         is_infinite = max_retries == -1
         last_exception = None
         local_attempt = 0  # 本次批次的尝试次数
+        completed = {}
 
         while is_infinite or attempt < max_retries:
             # 检查是否被取消
@@ -299,9 +334,24 @@ class OpenAITranslator(CommonTranslator):
             
             extract_glossary = bool(_custom_prompt_json) and config_extract
 
-            # 构建系统提示词和用户提示词（包含重试信息以避免缓存）
-            system_prompt = self._get_system_prompt(_source_lang, _target_lang, custom_prompt_json=_custom_prompt_json, line_break_prompt_json=_line_break_prompt_json, retry_attempt=retry_attempt, retry_reason=retry_reason, extract_glossary=extract_glossary)
-            user_prompt = self._build_user_prompt(texts, ctx, retry_attempt=retry_attempt, retry_reason=retry_reason)
+            numbered = self._uses_dashscope_flash() and not extract_glossary
+            # Keep the system prefix stable for DashScope. Only the user turn
+            # needs to describe missing regions on a retry.
+            system_prompt = self._get_system_prompt(
+                _source_lang, _target_lang, custom_prompt_json=_custom_prompt_json,
+                line_break_prompt_json=_line_break_prompt_json, retry_attempt=0 if numbered else retry_attempt,
+                retry_reason=retry_reason, extract_glossary=extract_glossary,
+            )
+            if numbered:
+                pending = [i for i in range(1, len(texts) + 1) if i not in completed]
+                regions = getattr(ctx, "text_regions", None) or []
+                user_prompt = self._build_unified_user_prompt([{
+                    "original_texts": [texts[i - 1] for i in pending],
+                    "text_order": pending,
+                    "text_regions": [regions[i - 1] if i <= len(regions) else None for i in pending],
+                }], ctx, retry_attempt=retry_attempt, retry_reason=retry_reason, is_image_mode=False)
+            else:
+                user_prompt = self._build_user_prompt(texts, ctx, retry_attempt=retry_attempt, retry_reason=retry_reason)
             messages = [{"role": "system", "content": system_prompt}]
             messages.extend(self._build_openai_context_messages(self.prev_context))
             messages.append({"role": "user", "content": user_prompt})
@@ -325,6 +375,8 @@ class OpenAITranslator(CommonTranslator):
                 }
                 if self.max_tokens is not None:
                     api_params["max_tokens"] = self.max_tokens
+                if numbered:
+                    api_params.update(enable_thinking=False, response_format={"type": "json_object"})
                 
                 def _extract_openai_stream_text(chunk):
                     if not (hasattr(chunk, 'choices') and chunk.choices):
@@ -445,7 +497,19 @@ class OpenAITranslator(CommonTranslator):
                              result_text = result_text.strip("`").strip()
                     
                     # 使用通用函数解析响应（支持JSON和纯文本）
-                    translations, new_terms = parse_hq_response(result_text)
+                    if numbered:
+                        completed.update(_numbered_translations(result_text, pending))
+                        if len(completed) < len(texts):
+                            last_exception = ValueError(f"Missing {len(texts) - len(completed)} translations")
+                            retry_attempt += 1
+                            retry_reason = str(last_exception)
+                            self.logger.warning("%s, retrying missing IDs", retry_reason)
+                            continue
+                        translations = [completed[i] for i in range(1, len(texts) + 1)]
+                        completed.clear()
+                        new_terms = []
+                    else:
+                        translations, new_terms = parse_hq_response(result_text)
                     
                     # 处理提取到的术语
                     if extract_glossary and new_terms:
