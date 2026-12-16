@@ -850,12 +850,19 @@ def sort_regions(
     force_simple_sort: bool = False
 ) -> List[TextBlock]:
     
-    if not regions:
-        return []
+    if len(regions) <= 1:
+        return list(regions)
 
     # If simple sort is forced, use it and return immediately.
     if force_simple_sort:
         return _simple_sort(regions, right_to_left)
+
+    # Tall vertical webtoon/manhwa strips read strictly top-to-bottom without
+    # multi-column comic panels; skip expensive Kumiko panel detection.
+    if img is not None and img.ndim >= 2:
+        img_h, img_w = img.shape[:2]
+        if img_w > 0 and (img_h / float(img_w)) >= 2.2:
+            img = None
 
     # 1. Panel detection + sorting within panels
     if img is not None:
