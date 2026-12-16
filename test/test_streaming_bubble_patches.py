@@ -27,7 +27,7 @@ def _parse_frames(raw_frames: list[bytes]) -> list[tuple[int, bytes]]:
 
 class TestStreamingBubblePatches(unittest.TestCase):
     def test_incremental_numbered_json_parser(self):
-        full = '{"translations": [{"id": 1, "translation": "你好，世界"}, {"id": 2, "translation": "第二句！"}]}'
+        full = '{\n  "translations": [\n    {"id": 1, "translation": "你好，世界"},\n    {"id": 2, "translation": "第二句！"}\n  ]\n}'
         allowed = {1, 2}
         emitted = set()
         collected = []
