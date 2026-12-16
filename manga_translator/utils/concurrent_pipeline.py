@@ -643,6 +643,9 @@ class ConcurrentPipeline:
 
             region_copy = copy.deepcopy(region_src)
             region_copy.translation = translated_text
+            region_copy.target_lang = config.translator.target_lang
+            region_copy._alignment = config.render.alignment
+            region_copy._direction = config.render.direction
             if not getattr(region_copy, "font_family", ""):
                 region_copy.font_family = config.render.font_family or getattr(self.translator, "font_family", "") or ""
             shifted_lines = []
@@ -651,7 +654,7 @@ class ConcurrentPipeline:
                 arr[:, 0] -= cx1
                 arr[:, 1] -= cy1
                 shifted_lines.append(arr.astype(np.int32))
-            region_copy.lines = np.array(shifted_lines, dtype=np.int32)
+            region_copy.lines = np.array(shifted_lines, dtype=np.int32) if shifted_lines else shifted_lines
             for attr in ("_min_rect", "_xyxy", "_xywh", "_center"):
                 if hasattr(region_copy, attr):
                     try:
@@ -674,7 +677,7 @@ class ConcurrentPipeline:
                 return
             patch_cb(ctx, region_index, cx1, cy1, cx2 - cx1, cy2 - cy1, rendered)
         except Exception as exc:
-            logger.debug(f"[流式补丁] 跳过气泡 {region_index} 预览补丁: {exc}")
+            logger.warning(f"[流式补丁] 跳过气泡 {region_index} 预览补丁: {exc}")
 
     async def _process_translation_batch(self, batch: List[tuple]):
         """处理一个翻译批次"""
