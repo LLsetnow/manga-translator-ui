@@ -119,3 +119,73 @@ def test_batch_progress_events_keep_original_page_indices_and_monotonic_sequence
     assert all(event["stage"] in {"prepare", "recognize", "result"} for event in progress)
     assert len([event for status, event in frames if status == 0 and event.get("type") == "result"]) == 2
     assert any(status == 3 and event.get("type") == "done" for status, event in frames)
+
+
+def test_batch_isolates_invalid_image_decode_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(share_module, "PAGE_PROGRESS_TRACE_PATH", tmp_path / "page-progress.jsonl")
+    service = share_module.MangaShare({"host": "127.0.0.1", "port": 5003})
+    service.desktop_config = SimpleNamespace()
+    service.save_info = {"output_folder": str(tmp_path)}
+    service.progress_queue = asyncio.Queue()
+
+    class FakeManga:
+        batch_concurrent = True
+        verbose = False
+
+        async def translate_batch(self, images_with_configs, save_info):
+            results = []
+            for image, _ in images_with_configs:
+                filename = Path(image.name).name
+                result = Image.new("RGB", (2, 2), (10, 20, 30))
+                output_path = Path(save_info["output_folder"]) / filename
+                result.save(output_path, format="PNG")
+                context = SimpleNamespace(
+                    image_name=image.name,
+                    result=result,
+                    output_path=str(output_path),
+                    translation_error=None,
+                )
+                self._stream_result_callback(context)
+                results.append(context)
+            return results
+
+    service.manga = FakeManga()
+
+    rgb_buf = io.BytesIO()
+    Image.new("RGB", (2, 2), (0, 0, 0)).save(rgb_buf, format="PNG")
+    cmyk_buf = io.BytesIO()
+    Image.new("CMYK", (2, 2), (0, 0, 0, 0)).save(cmyk_buf, format="JPEG")
+    bad_bytes = base64.b64encode(b"<html>404 Not Found</html>").decode("ascii")
+
+    payload = {
+        "taskId": "task_isolate_01",
+        "runId": "run-isolate-01",
+        "sourceUrl": "https://manga18.club/manhwa/example/54",
+        "outputFolder": str(tmp_path),
+        "images": [
+            {"image": base64.b64encode(rgb_buf.getvalue()).decode("ascii"), "filename": "021.webp", "pageIndex": 20},
+            {"image": bad_bytes, "filename": "028.webp", "pageIndex": 27},
+            {"image": base64.b64encode(cmyk_buf.getvalue()).decode("ascii"), "filename": "029.jpg", "pageIndex": 28},
+        ],
+    }
+
+    async def scenario():
+        await service.run_batch_image_method(payload)
+        frames = []
+        while not service.progress_queue.empty():
+            frame = await service.progress_queue.get()
+            status = frame[0]
+            length = int.from_bytes(frame[1:5], "big")
+            data = frame[5:5 + length]
+            if status in (0, 2, 3):
+                frames.append((status, share_module.json.loads(data)))
+        return frames
+
+    frames = asyncio.run(scenario())
+    results = [event for status, event in frames if status == 0 and event.get("type") == "result"]
+    errors = [event for status, event in frames if status == 0 and event.get("type") == "error"]
+    assert {event["pageIndex"] for event in results} == {20, 28}
+    assert len(errors) == 1
+    assert errors[0]["pageIndex"] == 27
+    assert errors[0]["stage"] == "decode"
+    assert any(status == 3 and event.get("type") == "done" for status, event in frames)
