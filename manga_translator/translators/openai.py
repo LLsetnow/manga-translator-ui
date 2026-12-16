@@ -25,6 +25,53 @@ from .keys import OPENAI_API_KEY
 BROWSER_HEADERS = OPENAI_CURL_HEADERS
 
 
+def _extract_streamed_numbered_translations(
+    buffer: str,
+    allowed_ids: set[int],
+    emitted_ids: set[int],
+) -> list[tuple[int, str]]:
+    """Incrementally extract completed {"id": N, "translation": "..."} items from a streamed JSON buffer."""
+    if not buffer or not allowed_ids:
+        return []
+    key_pos = buffer.find('"translations"')
+    if key_pos < 0:
+        return []
+    arr_pos = buffer.find("[", key_pos)
+    if arr_pos < 0:
+        return []
+
+    decoder = json.JSONDecoder()
+    pos = arr_pos + 1
+    length = len(buffer)
+    newly_found: list[tuple[int, str]] = []
+
+    while pos < length:
+        while pos < length and buffer[pos] in " \t\r\n,":
+            pos += 1
+        if pos >= length or buffer[pos] == "]":
+            break
+        if buffer[pos] != "{":
+            break
+        try:
+            item, next_pos = decoder.raw_decode(buffer, pos)
+        except json.JSONDecodeError:
+            # Incomplete object still streaming in; wait for more chunks.
+            break
+        pos = next_pos
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("id")
+        if not str(raw_id).isdecimal():
+            continue
+        idx = int(raw_id)
+        if idx in allowed_ids and idx not in emitted_ids:
+            text = item.get("translation")
+            if isinstance(text, str) and text.strip():
+                emitted_ids.add(idx)
+                newly_found.append((idx, text))
+    return newly_found
+
+
 def _numbered_translations(result_text: str, requested_ids: list[int]) -> dict[int, str]:
     """Accept only unambiguous region IDs when merging responses across attempts."""
     payload = json.loads(result_text)
@@ -400,13 +447,28 @@ class OpenAITranslator(CommonTranslator):
                         return None
                     return getattr(chunk.choices[0], 'finish_reason', None)
                 
-                def _on_stream_chunk(delta_text, _full_text):
+                stream_region_cb = getattr(ctx, "_on_stream_region_translated", None) if ctx is not None else None
+                streamed_emitted_ids: set[int] = set()
+                allowed_stream_ids = set(pending) if numbered else set()
+
+                def _on_stream_chunk(delta_text, full_text):
                     self._emit_stream_json_preview("[OpenAI Stream]", delta_text, source_texts=texts)
+                    if stream_region_cb is not None and numbered and full_text:
+                        try:
+                            newly = _extract_streamed_numbered_translations(
+                                full_text,
+                                allowed_stream_ids,
+                                streamed_emitted_ids,
+                            )
+                            for reg_id, reg_text in newly:
+                                stream_region_cb(reg_id - 1, reg_text)
+                        except Exception:
+                            pass
 
                 streamed_text = None
                 streamed_finish_reason = None
                 response = None
-                use_streaming = self._is_streaming_enabled(ctx)
+                use_streaming = self._is_streaming_enabled(ctx) or (stream_region_cb is not None and numbered)
 
                 async def _send_openai_request():
                     nonlocal response, streamed_text, streamed_finish_reason

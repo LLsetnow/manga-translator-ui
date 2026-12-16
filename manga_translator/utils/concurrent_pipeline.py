@@ -575,6 +575,107 @@ class ConcurrentPipeline:
         finally:
             logger.info("[翻译线程] 停止")
     
+    def _schedule_stream_patch(self, ctx, config, region_index: int, translated_text: str):
+        """Schedule asynchronous per-bubble local patch rendering as soon as one region finishes streaming."""
+        patch_cb = getattr(self.translator, "_stream_patch_callback", None)
+        if patch_cb is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(
+            self._render_single_region_patch(ctx, config, region_index, translated_text, patch_cb)
+        )
+        pending_tasks = getattr(ctx, "_stream_patch_tasks", None)
+        if pending_tasks is None:
+            pending_tasks = []
+            ctx._stream_patch_tasks = pending_tasks
+        pending_tasks.append(task)
+
+    async def _render_single_region_patch(self, ctx, config, region_index: int, translated_text: str, patch_cb):
+        try:
+            import copy
+            import cv2
+            from ..rendering import dispatch as dispatch_rendering
+
+            regions = getattr(ctx, "text_regions", None) or []
+            if region_index < 0 or region_index >= len(regions):
+                return
+            img_rgb = getattr(ctx, "img_rgb", None)
+            if img_rgb is None or img_rgb.ndim < 2:
+                return
+            img_h, img_w = img_rgb.shape[:2]
+
+            region_src = regions[region_index]
+            x1, y1, x2, y2 = region_src.xyxy
+            pad = max(20, int(round(max(x2 - x1, y2 - y1) * 0.12)))
+            cx1 = max(0, int(x1) - pad)
+            cy1 = max(0, int(y1) - pad)
+            cx2 = min(img_w, int(x2) + pad)
+            cy2 = min(img_h, int(y2) + pad)
+            if cx2 - cx1 < 8 or cy2 - cy1 < 8:
+                return
+
+            crop_orig = img_rgb[cy1:cy2, cx1:cx2].copy()
+            inpainted_full = getattr(ctx, "img_inpainted", None)
+            if inpainted_full is not None and inpainted_full.shape[:2] == (img_h, img_w):
+                crop_base = inpainted_full[cy1:cy2, cx1:cx2].copy()
+            else:
+                # Instant local bubble fill while full LaMa inpainting is still running.
+                crop_base = crop_orig.copy()
+                ch, cw = crop_base.shape[:2]
+                mask = np.zeros((ch, cw), dtype=np.uint8)
+                for line in getattr(region_src, "lines", []) or []:
+                    pts = np.asarray(line, dtype=np.int32).copy()
+                    pts[:, 0] = np.clip(pts[:, 0] - cx1, 0, cw - 1)
+                    pts[:, 1] = np.clip(pts[:, 1] - cy1, 0, ch - 1)
+                    cv2.fillPoly(mask, [pts], 255)
+                if np.any(mask):
+                    dilated = cv2.dilate(mask, np.ones((7, 7), np.uint8), iterations=1)
+                    ring = cv2.dilate(dilated, np.ones((9, 9), np.uint8), iterations=1) & (~dilated)
+                    ring_pixels = crop_base[ring > 0]
+                    if ring_pixels.size >= 3:
+                        fill_color = np.median(ring_pixels.reshape(-1, 3), axis=0).astype(np.uint8)
+                    else:
+                        fill_color = np.array([255, 255, 255], dtype=np.uint8)
+                    crop_base[dilated > 0] = fill_color
+
+            region_copy = copy.deepcopy(region_src)
+            region_copy.translation = translated_text
+            if not getattr(region_copy, "font_family", ""):
+                region_copy.font_family = config.render.font_family or getattr(self.translator, "font_family", "") or ""
+            shifted_lines = []
+            for line in getattr(region_copy, "lines", []) or []:
+                arr = np.asarray(line, dtype=np.float32).copy()
+                arr[:, 0] -= cx1
+                arr[:, 1] -= cy1
+                shifted_lines.append(arr.astype(np.int32))
+            region_copy.lines = np.array(shifted_lines, dtype=np.int32)
+            for attr in ("_min_rect", "_xyxy", "_xywh", "_center"):
+                if hasattr(region_copy, attr):
+                    try:
+                        delattr(region_copy, attr)
+                    except Exception:
+                        pass
+
+            rendered = await dispatch_rendering(
+                crop_base,
+                [region_copy],
+                config,
+                crop_orig,
+                return_debug_img=False,
+                skip_font_scaling=False,
+                skip_text_replacements=False,
+            )
+            if isinstance(rendered, tuple):
+                rendered = rendered[0]
+            if rendered is None:
+                return
+            patch_cb(ctx, region_index, cx1, cy1, cx2 - cx1, cy2 - cy1, rendered)
+        except Exception as exc:
+            logger.debug(f"[流式补丁] 跳过气泡 {region_index} 预览补丁: {exc}")
+
     async def _process_translation_batch(self, batch: List[tuple]):
         """处理一个翻译批次"""
         if not batch:
@@ -600,7 +701,18 @@ class ConcurrentPipeline:
                 self._notify_progress(ctx.image_name, 'translate', 'running', 'translating')
             self._check_cancelled_or_raise("翻译", f"批量翻译 {len(batch)} 张图片")
             # 直接调用翻译（已经在独立线程的事件循环中）
-            translated_batch = await self.translator._batch_translate_contexts(batch, len(batch))
+            has_patch_cb = getattr(self.translator, "_stream_patch_callback", None) is not None
+            if has_patch_cb and len(batch) == 1:
+                _pctx, _pcfg = batch[0]
+                _pctx._on_stream_region_translated = (
+                    lambda r_idx, r_txt, c=_pctx, cfg=_pcfg: self._schedule_stream_patch(c, cfg, r_idx, r_txt)
+                )
+            try:
+                translated_batch = await self.translator._batch_translate_contexts(batch, len(batch))
+            finally:
+                for _pctx, _ in batch:
+                    if hasattr(_pctx, "_on_stream_region_translated"):
+                        delattr(_pctx, "_on_stream_region_translated")
             self._check_cancelled_or_raise("翻译", f"批量翻译 {len(batch)} 张图片")
             
             self._bump_stat('translation', len(batch))
