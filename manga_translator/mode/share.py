@@ -39,6 +39,7 @@ PROCESS_DIR_NAME = ".immersive-translate"
 CACHE_WRITE_LOCK = Lock()
 SHARED_BACKEND_PROTOCOL = "manga-translator-ui-shared-v2"
 PAGE_PROGRESS_VERSION = 1
+BATCH_BINARY_STREAM_VERSION = 1
 PAGE_PROGRESS_TRACE_PATH = FilePath(tempfile.gettempdir()) / "immersive-translate" / "page-progress.jsonl"
 
 
@@ -99,14 +100,105 @@ def _load_desktop_config(raw_config: dict | None = None) -> tuple[Config, dict, 
     return config, translator_params, save_info
 
 
-def _decode_image(value: str) -> Image.Image:
+_MIME_BY_EXT = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+}
+
+_EXT_BY_PIL_FORMAT = {
+    "JPEG": ".jpg",
+    "PNG": ".png",
+    "WEBP": ".webp",
+}
+
+
+def _decode_image_bytes(raw: bytes) -> tuple[Image.Image, str]:
     try:
-        raw = base64.b64decode(value, validate=True)
         with Image.open(io.BytesIO(raw)) as image:
+            image_format = (image.format or "").upper()
             image.load()
-            return image.copy()
+            return image.copy(), image_format
     except Exception:
         raise HTTPException(status_code=422, detail="Invalid image data")
+
+
+def _decode_image(value: object) -> Image.Image:
+    try:
+        if isinstance(value, (bytes, bytearray)):
+            raw = bytes(value)
+        elif isinstance(value, str):
+            raw = base64.b64decode(value, validate=True)
+        else:
+            raise ValueError("Unsupported image payload")
+    except Exception:
+        raise HTTPException(status_code=422, detail="Invalid image data")
+    image, _ = _decode_image_bytes(raw)
+    return image
+
+
+def _prepare_batch_input_image(raw_or_b64: object, page_dir: FilePath, filename: str) -> tuple[Image.Image, FilePath]:
+    if isinstance(raw_or_b64, (bytes, bytearray)):
+        raw = bytes(raw_or_b64)
+    elif isinstance(raw_or_b64, str):
+        try:
+            raw = base64.b64decode(raw_or_b64, validate=True)
+        except Exception:
+            raise HTTPException(status_code=422, detail="Invalid image data")
+    else:
+        raise HTTPException(status_code=422, detail="Invalid image data")
+
+    image, image_format = _decode_image_bytes(raw)
+    page_dir.mkdir(parents=True, exist_ok=True)
+    input_path = page_dir / filename
+    if image.mode in ("RGB", "RGBA", "L", "LA") and image_format in _EXT_BY_PIL_FORMAT:
+        # Preserve original encoded bytes to avoid redundant full-resolution PNG re-encoding.
+        input_path.write_bytes(raw)
+    else:
+        if image.mode not in ("RGB", "RGBA", "L", "LA"):
+            image = image.convert("RGB")
+        image.save(input_path, format="PNG")
+    image.name = str(input_path)
+    return image, input_path
+
+
+def _encode_stream_result_image(
+    ctx: object,
+    result_path: FilePath | None = None,
+    save_info: dict | None = None,
+) -> tuple[bytes, str]:
+    if result_path is not None and result_path.is_file():
+        ext = result_path.suffix.lower()
+        mime_type = _MIME_BY_EXT.get(ext)
+        if mime_type:
+            file_bytes = result_path.read_bytes()
+            if file_bytes:
+                return file_bytes, mime_type
+
+    img = getattr(ctx, "result", None)
+    if isinstance(img, Image.Image):
+        fmt = str((save_info or {}).get("format") or "").strip().lower()
+        quality = (save_info or {}).get("save_quality")
+        try:
+            quality_int = max(50, min(100, int(quality))) if quality is not None else 90
+        except (TypeError, ValueError):
+            quality_int = 90
+        buf = io.BytesIO()
+        if fmt in ("jpg", "jpeg") and img.mode in ("RGB", "L"):
+            img.save(buf, format="JPEG", quality=quality_int)
+            return buf.getvalue(), "image/jpeg"
+        if fmt == "webp":
+            img.save(buf, format="WEBP", quality=quality_int)
+            return buf.getvalue(), "image/webp"
+
+    return transform_to_image(ctx), "image/png"
+
+
+def _build_binary_result_frame(meta: dict, image_bytes: bytes) -> bytes:
+    meta_bytes = json.dumps(meta, ensure_ascii=False).encode("utf-8")
+    body = len(meta_bytes).to_bytes(4, "big") + meta_bytes + image_bytes
+    return b"" + len(body).to_bytes(4, "big") + body
 
 
 def _decode_attributes(method_name: str, payload: dict) -> dict:
@@ -529,19 +621,8 @@ class MangaShare:
             # writes the final image. The browser still needs those final bytes,
             # so reopen the verified output instead of treating the cleared
             # in-memory result as a translation failure.
-            if getattr(result, "result", None) is None:
-                result_output_path = getattr(result, "output_path", None)
-                output_file = FilePath(str(result_output_path)) if result_output_path else None
-                if (
-                    getattr(result, "success", False)
-                    and output_file is not None
-                    and output_file.is_file()
-                ):
-                    with Image.open(output_file) as saved_image:
-                        saved_image.load()
-                        result.result = saved_image.copy()
-            result_bytes = transform_to_image(result)
             result_path = FilePath(str(getattr(result, "output_path", "") or translated_root / filename))
+            result_bytes, _ = _encode_stream_result_image(result, result_path, self.save_info)
             _write_task_manifest_result(
                 payload.get("taskId", ""),
                 payload.get("pageIndex"),
@@ -583,6 +664,7 @@ class MangaShare:
         previous_batch_concurrent = getattr(self.manga, "batch_concurrent", False)
         task_id = str(payload.get("taskId") or "")[:160]
         run_id = str(payload.get("runId") or "")[:160]
+        binary_results = bool(payload.get("binaryResults"))
         progress_sequence = 0
         progress_sequence_lock = Lock()
         try:
@@ -708,11 +790,11 @@ class MangaShare:
                     return
 
                 try:
-                    result_bytes = transform_to_image(ctx)
-                    emit_page_progress(page_index, "result", "running", "delivering")
                     result_path = FilePath(str(
                         getattr(ctx, "output_path", "") or translated_root / meta["filename"]
                     ))
+                    result_bytes, result_mime = _encode_stream_result_image(ctx, result_path, self.save_info)
+                    emit_page_progress(page_index, "result", "running", "delivering")
                     _write_task_manifest_result(
                         payload.get("taskId", ""),
                         page_index,
@@ -722,14 +804,34 @@ class MangaShare:
                         image_url=meta["imageUrl"],
                         filename=meta["filename"],
                     )
-                    put_frame_from_worker(0, {
-                        "type": "result",
-                        "taskId": task_folder,
-                        "pageIndex": page_index,
-                        "filename": meta["filename"],
-                        "mimeType": "image/png",
-                        "data": base64.b64encode(result_bytes).decode("ascii"),
-                    })
+                    if binary_results:
+                        binary_frame = _build_binary_result_frame(
+                            {
+                                "type": "result",
+                                "taskId": task_folder,
+                                "pageIndex": page_index,
+                                "filename": meta["filename"],
+                                "mimeType": result_mime,
+                            },
+                            result_bytes,
+                        )
+                        if get_ident() == stream_loop_thread:
+                            self.progress_queue.put_nowait(binary_frame)
+                        else:
+                            future = asyncio.run_coroutine_threadsafe(
+                                self.progress_queue.put(binary_frame),
+                                loop,
+                            )
+                            future.result()
+                    else:
+                        put_frame_from_worker(0, {
+                            "type": "result",
+                            "taskId": task_folder,
+                            "pageIndex": page_index,
+                            "filename": meta["filename"],
+                            "mimeType": result_mime,
+                            "data": base64.b64encode(result_bytes).decode("ascii"),
+                        })
                 except Exception as error:
                     emit_page_progress(page_index, "result", "error", "stream-result", str(error))
                     put_frame_from_worker(0, {
@@ -743,7 +845,7 @@ class MangaShare:
 
             self.manga._stream_result_callback = stream_result
             self.manga._stream_progress_callback = stream_progress
-            for index, entry in enumerate(entries):
+            async def _prepare_entry(index: int, entry: object):
                 filename = FilePath(
                     str((entry.get("filename") if isinstance(entry, dict) else None) or f"page-{index + 1}.png")
                 ).name
@@ -751,20 +853,18 @@ class MangaShare:
                     page_index = int(entry.get("pageIndex", index)) if isinstance(entry, dict) else index
                 except (TypeError, ValueError):
                     page_index = index
-                if not isinstance(entry, dict) or not entry.get("image"):
-                    error_text = f"第 {index + 1} 张图片数据无效"
-                    print(f"[SHARED BATCH PAGE ERROR] pageIndex={page_index} filename={filename}: {error_text}", flush=True)
-                    emitted_pages.add(page_index)
-                    emit_page_progress(page_index, "prepare", "error", "decode", error_text)
-                    put_frame_from_worker(0, {
-                        "type": "error",
-                        "taskId": task_folder,
+                raw_source = None
+                if isinstance(entry, dict):
+                    raw_source = entry.get("imageBytes")
+                    if raw_source is None:
+                        raw_source = entry.get("image")
+                if not isinstance(entry, dict) or not raw_source:
+                    return {
+                        "status": "error",
                         "pageIndex": page_index,
                         "filename": filename,
-                        "error": error_text,
-                        "stage": "decode",
-                    })
-                    continue
+                        "error": f"第 {index + 1} 张图片无效",
+                    }
                 cached_path = _manifest_page_path(
                     task_folder,
                     page_index,
@@ -772,28 +872,58 @@ class MangaShare:
                     source_url,
                 )
                 if cached_path is not None and cached_path.is_file():
+                    return {
+                        "status": "skipped",
+                        "pageIndex": page_index,
+                        "filename": filename,
+                    }
+                try:
+                    page_dir = temp_root / f"{index:04d}"
+                    image, input_path = await asyncio.to_thread(
+                        _prepare_batch_input_image,
+                        raw_source,
+                        page_dir,
+                        filename,
+                    )
+                    return {
+                        "status": "ok",
+                        "pageIndex": page_index,
+                        "filename": filename,
+                        "imageUrl": str(entry.get("imageUrl") or "")[:4000],
+                        "image": image,
+                        "input_path": input_path,
+                    }
+                except Exception as page_exc:
+                    error_text = str(getattr(page_exc, "detail", None) or page_exc)
+                    return {
+                        "status": "error",
+                        "pageIndex": page_index,
+                        "filename": filename,
+                        "error": error_text,
+                        "exc_type": type(page_exc).__name__,
+                    }
+
+            prepared_entries = await asyncio.gather(
+                *(_prepare_entry(index, entry) for index, entry in enumerate(entries))
+            )
+            for item in prepared_entries:
+                page_index = item["pageIndex"]
+                filename = item["filename"]
+                if item["status"] == "skipped":
                     emitted_pages.add(page_index)
                     put_frame_from_worker(0, {
                         "type": "skipped",
                         "taskId": task_folder,
                         "pageIndex": page_index,
                         "filename": filename,
-                        "error": "缓存中已有结果图片",
+                        "error": "已有结果图片",
                     })
                     continue
-                try:
-                    image = _decode_image(entry["image"])
-                    if image.mode not in ("RGB", "RGBA", "L", "LA"):
-                        image = image.convert("RGB")
-                    page_dir = temp_root / f"{index:04d}"
-                    page_dir.mkdir(parents=True, exist_ok=True)
-                    input_path = page_dir / filename
-                    image.save(input_path, format="PNG")
-                except Exception as page_exc:
-                    error_text = str(getattr(page_exc, "detail", None) or page_exc)
+                if item["status"] == "error":
+                    error_text = item["error"]
+                    exc_prefix = f"{item['exc_type']}: " if item.get("exc_type") else ""
                     print(
-                        f"[SHARED BATCH PAGE ERROR] pageIndex={page_index} filename={filename} "
-                        f"{type(page_exc).__name__}: {error_text}",
+                        f"[SHARED BATCH PAGE ERROR] pageIndex={page_index} filename={filename} {exc_prefix}{error_text}",
                         flush=True,
                     )
                     emitted_pages.add(page_index)
@@ -807,11 +937,13 @@ class MangaShare:
                         "stage": "decode",
                     })
                     continue
-                image.name = str(input_path)
+
+                image = item["image"]
+                input_path = item["input_path"]
                 meta = {
                     "pageIndex": page_index,
                     "filename": filename,
-                    "imageUrl": str(entry.get("imageUrl") or "")[:4000],
+                    "imageUrl": item["imageUrl"],
                 }
                 page_by_input_path[str(input_path.resolve())] = meta
                 page_by_basename.setdefault(filename, []).append(meta)
@@ -1269,6 +1401,8 @@ class MangaShare:
                 "protocol": SHARED_BACKEND_PROTOCOL,
                 "configApiVersion": 2,
                 "pageProgressVersion": PAGE_PROGRESS_VERSION,
+                "batchMultipartUpload": True,
+                "batchBinaryStreamVersion": BATCH_BINARY_STREAM_VERSION,
                 "pid": os.getpid(),
                 "host": self.host,
                 "port": self.port,
@@ -1396,12 +1530,32 @@ class MangaShare:
             self.check_nonce(request)
             payload = None
             try:
-                payload = await request.json()
-                entries = payload.get("images") if isinstance(payload, dict) else None
-                if not isinstance(entries, list) or not entries:
-                    raise HTTPException(status_code=422, detail="Invalid batch image data")
-            except Exception:
+                content_type = (request.headers.get("content-type") or "").lower()
+                if content_type.startswith("multipart/form-data"):
+                    form = await request.form()
+                    meta_raw = form.get("meta")
+                    if not isinstance(meta_raw, str):
+                        raise HTTPException(status_code=422, detail="Invalid multipart batch metadata")
+                    payload = json.loads(meta_raw)
+                    entries = payload.get("images") if isinstance(payload, dict) else None
+                    if not isinstance(entries, list) or not entries:
+                        raise HTTPException(status_code=422, detail="Invalid batch image data")
+                    for idx, entry in enumerate(entries):
+                        if not isinstance(entry, dict):
+                            continue
+                        field_name = str(entry.get("fileField") or f"file_{idx}")
+                        upload = form.get(field_name)
+                        if upload is not None and hasattr(upload, "read"):
+                            entry["imageBytes"] = await upload.read()
+                else:
+                    payload = await request.json()
+                    entries = payload.get("images") if isinstance(payload, dict) else None
+                    if not isinstance(entries, list) or not entries:
+                        raise HTTPException(status_code=422, detail="Invalid batch image data")
+            except HTTPException:
                 raise
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail=f"Invalid batch image data: {exc}") from exc
 
             progress_queue = await self._acquire_lock(
                 f"image-batch:{payload.get('taskId') or 'anonymous'}"
