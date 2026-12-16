@@ -46,7 +46,7 @@ def _extract_streamed_numbered_translations(
     newly_found: list[tuple[int, str]] = []
 
     while pos < length:
-        while pos < length and buffer[pos] in " \t\r\n,":
+        while pos < length and (buffer[pos].isspace() or buffer[pos] == ","):
             pos += 1
         if pos >= length or buffer[pos] == "]":
             break
