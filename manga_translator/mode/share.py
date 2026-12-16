@@ -744,11 +744,27 @@ class MangaShare:
             self.manga._stream_result_callback = stream_result
             self.manga._stream_progress_callback = stream_progress
             for index, entry in enumerate(entries):
+                filename = FilePath(
+                    str((entry.get("filename") if isinstance(entry, dict) else None) or f"page-{index + 1}.png")
+                ).name
+                try:
+                    page_index = int(entry.get("pageIndex", index)) if isinstance(entry, dict) else index
+                except (TypeError, ValueError):
+                    page_index = index
                 if not isinstance(entry, dict) or not entry.get("image"):
-                    raise HTTPException(status_code=422, detail=f"第 {index + 1} 张图片数据无效")
-                image = _decode_image(entry["image"])
-                filename = FilePath(str(entry.get("filename") or f"page-{index + 1}.png")).name
-                page_index = int(entry.get("pageIndex", index))
+                    error_text = f"第 {index + 1} 张图片数据无效"
+                    print(f"[SHARED BATCH PAGE ERROR] pageIndex={page_index} filename={filename}: {error_text}", flush=True)
+                    emitted_pages.add(page_index)
+                    emit_page_progress(page_index, "prepare", "error", "decode", error_text)
+                    put_frame_from_worker(0, {
+                        "type": "error",
+                        "taskId": task_folder,
+                        "pageIndex": page_index,
+                        "filename": filename,
+                        "error": error_text,
+                        "stage": "decode",
+                    })
+                    continue
                 cached_path = _manifest_page_path(
                     task_folder,
                     page_index,
@@ -765,10 +781,32 @@ class MangaShare:
                         "error": "缓存中已有结果图片",
                     })
                     continue
-                page_dir = temp_root / f"{index:04d}"
-                page_dir.mkdir(parents=True, exist_ok=True)
-                input_path = page_dir / filename
-                image.save(input_path, format="PNG")
+                try:
+                    image = _decode_image(entry["image"])
+                    if image.mode not in ("RGB", "RGBA", "L", "LA"):
+                        image = image.convert("RGB")
+                    page_dir = temp_root / f"{index:04d}"
+                    page_dir.mkdir(parents=True, exist_ok=True)
+                    input_path = page_dir / filename
+                    image.save(input_path, format="PNG")
+                except Exception as page_exc:
+                    error_text = str(getattr(page_exc, "detail", None) or page_exc)
+                    print(
+                        f"[SHARED BATCH PAGE ERROR] pageIndex={page_index} filename={filename} "
+                        f"{type(page_exc).__name__}: {error_text}",
+                        flush=True,
+                    )
+                    emitted_pages.add(page_index)
+                    emit_page_progress(page_index, "prepare", "error", "decode", error_text)
+                    put_frame_from_worker(0, {
+                        "type": "error",
+                        "taskId": task_folder,
+                        "pageIndex": page_index,
+                        "filename": filename,
+                        "error": error_text,
+                        "stage": "decode",
+                    })
+                    continue
                 image.name = str(input_path)
                 meta = {
                     "pageIndex": page_index,
@@ -845,8 +883,11 @@ class MangaShare:
                 + json.dumps(done_payload, ensure_ascii=False).encode("utf-8")
             )
         except Exception as exc:
+            error_text = str(getattr(exc, "detail", None) or exc)
+            print(f"[SHARED BATCH ERROR] {type(exc).__name__}: {error_text}", flush=True)
+            traceback.print_exc()
             error_payload = json.dumps(
-                {"type": "error", "error": str(exc), "stage": "batch-translate"},
+                {"type": "error", "error": error_text, "stage": "batch-translate"},
                 ensure_ascii=False,
             ).encode("utf-8")
             await self.progress_queue.put(b'\x02' + len(error_payload).to_bytes(4, "big") + error_payload)
