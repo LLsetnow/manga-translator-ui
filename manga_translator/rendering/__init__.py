@@ -25,6 +25,7 @@ from ..utils import (
     rotate_polygons,
 )
 from . import text_render
+from .bubble_centering import vertically_center_in_bubble
 from .auto_linebreak import (
     _is_chinese_lang,
     _solve_unified_no_br_layout,
@@ -2473,6 +2474,37 @@ async def dispatch(
                 delattr(region, '_rich_text_rules_applied')
             except Exception:
                 pass
+
+    # Layout's 'center' anchor starts from the OCR box. After the final
+    # measurement, move the body toward the center of a verified complete
+    # bubble without changing font size, line breaks or manual editor anchors.
+    if original_img is not None and config.render.center_text_in_bubble and not skip_font_scaling:
+        for index, (region, points) in enumerate(zip(text_regions, dst_points_list)):
+            if points is None:
+                continue
+            body_center_y = None
+            if is_rich_text_document(_region_render_value(region)):
+                reference = _calc_region_dst_points_for_font(
+                    region,
+                    region.font_size,
+                    _resolve_region_render_horizontal(region),
+                    _resolve_line_spacing_multiplier(region, config),
+                    _resolve_letter_spacing_multiplier(region, config),
+                    config,
+                    anchor_mode='center',
+                )
+                if reference is None:
+                    continue
+                # Ruby and decoration can move the box center away from the
+                # body center; do not use their extents as the optical anchor.
+                body_center_y = np.mean(points[..., 1] - reference[..., 1]) + region.center[1]
+            dst_points_list[index] = vertically_center_in_bubble(
+                original_img,
+                region.xyxy,
+                points,
+                (other for j, other in enumerate(dst_points_list) if j != index and other is not None),
+                body_center_y=body_center_y,
+            )
 
     # 先完成所有区域的特效/描边，再绘制所有正文；否则后绘制区域的
     # 描边会覆盖先前区域的文字，尤其是相邻或重叠文本框。
