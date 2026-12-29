@@ -1266,6 +1266,14 @@ class ConcurrentPipeline:
         """Run the concurrent pipeline for the backend-planned pending inputs."""
         self.total_images = len(file_paths)
         self.start_time = datetime.now(timezone.utc)
+
+        if threading.current_thread() is threading.main_thread():
+            try:
+                from ..rendering.text_render import DEFAULT_FONT_FAMILY, ensure_qt_runtime, set_font
+                ensure_qt_runtime()
+                set_font(DEFAULT_FONT_FAMILY)
+            except Exception as exc:
+                logger.debug(f"[并发流水线] 预初始化 Qt 离屏运行时失败（忽略）: {exc}")
         
         logger.info(f"[并发流水线] 开始处理 {self.total_images} 张图片")
         logger.info(

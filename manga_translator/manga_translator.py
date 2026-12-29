@@ -85,6 +85,7 @@ from .upscaling import dispatch as dispatch_upscaling
 from .upscaling import prepare as prepare_upscaling
 from .upscaling import unload as unload_upscaling
 from .utils.ai_image_preprocess import normalize_ai_image
+from .utils.gpu_lock import gpu_inference_guard
 from .utils.path_manager import (
     find_inpainted_path,
     find_json_path,
@@ -1834,19 +1835,48 @@ class MangaTranslator:
                     pass
         self._colorizer_history_images = []
 
+    _REMOTE_API_OCR_ENGINES = frozenset({
+        'qwen_vl',
+        'doubao_vl',
+        'glm_vl',
+        'kimi_vl',
+        'openai_ocr',
+        'gemini_ocr',
+    })
+    _REMOTE_API_COLORIZERS = frozenset({
+        'openai_colorizer',
+        'gemini_colorizer',
+    })
+
+    @staticmethod
+    def _enum_name(value) -> str:
+        return str(value.value if hasattr(value, 'value') else value or '').strip().lower()
+
     async def _run_colorizer(self, config: Config, ctx: Context):
         current_time = time.time()
         self._model_usage_timestamps[("colorizer", config.colorizer.colorizer)] = current_time
 
-        result = await dispatch_colorization(
-            config.colorizer.colorizer,
-            colorization_size=config.colorizer.colorization_size,
-            denoise_sigma=config.colorizer.denoise_sigma,
-            device=self.device,
-            image=ctx.input,
-            config=config,
-            colorizer_history_images=self._get_colorizer_history_images(config),
-        )
+        if self._enum_name(config.colorizer.colorizer) in self._REMOTE_API_COLORIZERS:
+            result = await dispatch_colorization(
+                config.colorizer.colorizer,
+                colorization_size=config.colorizer.colorization_size,
+                denoise_sigma=config.colorizer.denoise_sigma,
+                device=self.device,
+                image=ctx.input,
+                config=config,
+                colorizer_history_images=self._get_colorizer_history_images(config),
+            )
+        else:
+            with gpu_inference_guard():
+                result = await dispatch_colorization(
+                    config.colorizer.colorizer,
+                    colorization_size=config.colorizer.colorization_size,
+                    denoise_sigma=config.colorizer.denoise_sigma,
+                    device=self.device,
+                    image=ctx.input,
+                    config=config,
+                    colorizer_history_images=self._get_colorizer_history_images(config),
+                )
         self._append_colorizer_history_image(config, result)
         return result
 
@@ -1891,13 +1921,14 @@ class MangaTranslator:
         else:
             upscale_ratio_num = config.upscale.upscale_ratio
         
-        result = (await dispatch_upscaling(
-            config.upscale.upscaler, 
-            [ctx.img_colorized], 
-            upscale_ratio_num, 
-            self.device,
-            **upscaler_kwargs
-        ))[0]
+        with gpu_inference_guard():
+            result = (await dispatch_upscaling(
+                config.upscale.upscaler,
+                [ctx.img_colorized],
+                upscale_ratio_num,
+                self.device,
+                **upscaler_kwargs,
+            ))[0]
         
         if self.models_ttl > 0:
             logger.info(f"Upscaling model {config.upscale.upscaler} will be unloaded after {self.models_ttl}s of inactivity")
@@ -1951,24 +1982,25 @@ class MangaTranslator:
             use_yolo_obb = config.detector.use_yolo_obb
             if self.load_text:
                 use_yolo_obb = False
-            result = await dispatch_detection(
-                config.detector.detector,
-                ctx.img_rgb,
-                config.detector.detection_size,
-                config.detector.text_threshold,
-                config.detector.box_threshold,
-                config.detector.unclip_ratio,
-                self.device,
-                self.verbose,
-                use_yolo_obb,
-                config.detector.yolo_obb_conf,
-                config.detector.yolo_obb_overlap_threshold,
-                config.detector.min_box_area_ratio,
-                self._result_path,
-                config.detector.det_rearrange_min_effective_short_side,
-                use_sfx_filter=bool(getattr(config.detector, 'use_sfx_filter', False)),
-                sfx_filter_include_bubble_text=bool(getattr(config.detector, 'sfx_filter_include_bubble_text', False)),
-            )
+            with gpu_inference_guard():
+                result = await dispatch_detection(
+                    config.detector.detector,
+                    ctx.img_rgb,
+                    config.detector.detection_size,
+                    config.detector.text_threshold,
+                    config.detector.box_threshold,
+                    config.detector.unclip_ratio,
+                    self.device,
+                    self.verbose,
+                    use_yolo_obb,
+                    config.detector.yolo_obb_conf,
+                    config.detector.yolo_obb_overlap_threshold,
+                    config.detector.min_box_area_ratio,
+                    self._result_path,
+                    config.detector.det_rearrange_min_effective_short_side,
+                    use_sfx_filter=bool(getattr(config.detector, 'use_sfx_filter', False)),
+                    sfx_filter_include_bubble_text=bool(getattr(config.detector, 'sfx_filter_include_bubble_text', False)),
+                )
         
             # 处理bbox调试图（如果检测器返回了）
             if self.verbose and result and len(result) == 3 and result[2] is not None:
@@ -2242,11 +2274,12 @@ class MangaTranslator:
             try:
                 import torch
                 if torch.cuda.is_available():
-                    if aggressive:
-                        torch.cuda.empty_cache()
-                        if hasattr(torch.cuda, 'ipc_collect'):
-                            torch.cuda.ipc_collect()
-                    torch.cuda.synchronize()
+                    with gpu_inference_guard():
+                        if aggressive:
+                            torch.cuda.empty_cache()
+                            if hasattr(torch.cuda, 'ipc_collect'):
+                                torch.cuda.ipc_collect()
+                        torch.cuda.synchronize()
             except Exception:
                 pass
 
@@ -2654,15 +2687,27 @@ class MangaTranslator:
             primary_ocr_engine = config.ocr.ocr
             ocr_name = primary_ocr_engine.value if hasattr(primary_ocr_engine, 'value') else primary_ocr_engine
             logger.info(f"Running primary OCR with: {ocr_name}")
-            textlines = await dispatch_ocr(
-                primary_ocr_engine,
-                ctx.img_rgb,
-                ctx.textlines,
-                config.ocr,
-                self.device,
-                self.verbose,
-                runtime_config=config,
-            )
+            if self._enum_name(primary_ocr_engine) in self._REMOTE_API_OCR_ENGINES:
+                textlines = await dispatch_ocr(
+                    primary_ocr_engine,
+                    ctx.img_rgb,
+                    ctx.textlines,
+                    config.ocr,
+                    self.device,
+                    self.verbose,
+                    runtime_config=config,
+                )
+            else:
+                with gpu_inference_guard():
+                    textlines = await dispatch_ocr(
+                        primary_ocr_engine,
+                        ctx.img_rgb,
+                        ctx.textlines,
+                        config.ocr,
+                        self.device,
+                        self.verbose,
+                        runtime_config=config,
+                    )
 
             # --- BEGIN: HYBRID OCR LOGIC ---
             if config.ocr.use_hybrid_ocr:
@@ -2684,15 +2729,27 @@ class MangaTranslator:
                     
                     secondary_ocr_name = secondary_ocr_engine.value if hasattr(secondary_ocr_engine, 'value') else secondary_ocr_engine
                     logger.info(f"Running secondary OCR with: {secondary_ocr_name}")
-                    secondary_results = await dispatch_ocr(
-                        secondary_ocr_engine,
-                        ctx.img_rgb,
-                        failed_textlines,
-                        secondary_config,
-                        self.device,
-                        self.verbose,
-                        runtime_config=config,
-                    )
+                    if self._enum_name(secondary_ocr_engine) in self._REMOTE_API_OCR_ENGINES:
+                        secondary_results = await dispatch_ocr(
+                            secondary_ocr_engine,
+                            ctx.img_rgb,
+                            failed_textlines,
+                            secondary_config,
+                            self.device,
+                            self.verbose,
+                            runtime_config=config,
+                        )
+                    else:
+                        with gpu_inference_guard():
+                            secondary_results = await dispatch_ocr(
+                                secondary_ocr_engine,
+                                ctx.img_rgb,
+                                failed_textlines,
+                                secondary_config,
+                                self.device,
+                                self.verbose,
+                                runtime_config=config,
+                            )
                     
                     # Merge the results back into the original list
                     for i, result_tl in zip(failed_indices, secondary_results):
@@ -3230,19 +3287,20 @@ class MangaTranslator:
         # ✅ 检查停止标志
         await asyncio.sleep(0)
         self._check_cancelled()
-        
-        return await dispatch_mask_refinement(
-            ctx.text_regions,
-            ctx.img_rgb,
-            ctx.mask_raw,
-            method='fit_text',
-            dilation_offset=config.mask_dilation_offset,
-            verbose=self.verbose,
-            kernel_size=self.kernel_size,
-            use_model_bubble_repair_intersection=bool(getattr(config.ocr, 'use_model_bubble_repair_intersection', False)),
-            limit_mask_dilation_to_bubble_mask=bool(getattr(config.ocr, 'limit_mask_dilation_to_bubble_mask', False)),
-            debug_path_fn=self._result_path if self.verbose else None,
-        )
+
+        with gpu_inference_guard():
+            return await dispatch_mask_refinement(
+                ctx.text_regions,
+                ctx.img_rgb,
+                ctx.mask_raw,
+                method='fit_text',
+                dilation_offset=config.mask_dilation_offset,
+                verbose=self.verbose,
+                kernel_size=self.kernel_size,
+                use_model_bubble_repair_intersection=bool(getattr(config.ocr, 'use_model_bubble_repair_intersection', False)),
+                limit_mask_dilation_to_bubble_mask=bool(getattr(config.ocr, 'limit_mask_dilation_to_bubble_mask', False)),
+                debug_path_fn=self._result_path if self.verbose else None,
+            )
 
     async def _run_inpainting(self, config: Config, ctx: Context):
         # ✅ 检查停止标志
@@ -3311,9 +3369,10 @@ class MangaTranslator:
 
                     async def _inpaint_block(crop, msk):
                         self._check_cancelled()
-                        return await dispatch_inpainting(
-                            config.inpainter.inpainter, crop, msk, config.inpainter,
-                            config.inpainter.inpainting_size, self.device, self.verbose)
+                        with gpu_inference_guard():
+                            return await dispatch_inpainting(
+                                config.inpainter.inpainter, crop, msk, config.inpainter,
+                                config.inpainter.inpainting_size, self.device, self.verbose)
 
                     result, block_count = await inpaint_regions_per_block(
                         filled_img, remaining_mask, _inpaint_block)
@@ -3333,15 +3392,16 @@ class MangaTranslator:
         current_time = time.time()
         self._model_usage_timestamps[("inpainting", config.inpainter.inpainter)] = current_time
         try:
-            result = await dispatch_inpainting(
-                config.inpainter.inpainter,
-                img_for_inpaint,
-                mask_for_inpaint,
-                config.inpainter,
-                config.inpainter.inpainting_size,
-                self.device,
-                self.verbose,
-            )
+            with gpu_inference_guard():
+                result = await dispatch_inpainting(
+                    config.inpainter.inpainter,
+                    img_for_inpaint,
+                    mask_for_inpaint,
+                    config.inpainter,
+                    config.inpainter.inpainting_size,
+                    self.device,
+                    self.verbose,
+                )
             return result
         finally:
             self._log_cuda_memory_snapshot("inpainting/after_dispatch")

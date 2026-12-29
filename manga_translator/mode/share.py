@@ -1959,6 +1959,16 @@ class MangaShare:
             )
             return streaming_response
 
+        # Initialize Qt's offscreen QGuiApplication on the main thread before
+        # serving requests so worker threads in ConcurrentPipeline never create
+        # QGuiApplication off-main-thread (which crashes Qt6Gui.dll on Windows).
+        try:
+            from ..rendering.text_render import DEFAULT_FONT_FAMILY, ensure_qt_runtime, set_font
+            ensure_qt_runtime()
+            set_font(DEFAULT_FONT_FAMILY)
+        except Exception as exc:
+            print(f"[SHARED] Offscreen Qt runtime bootstrap skipped: {exc}", flush=True)
+
         config = uvicorn.Config(
             app, 
             host=self.host, 
