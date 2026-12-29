@@ -33,7 +33,8 @@ except Exception:
 DEFAULT_FONT_FAMILY = 'Microsoft YaHei UI'
 FONT_STYLE_SEPARATOR = '::'
 _thread_state = threading.local()
-_qt_runtime_lock = threading.Lock()
+_qt_runtime_lock = threading.RLock()
+qt_render_lock = threading.RLock()
 _qt_runtime_app = None
 _font_descriptor_cache = {}
 _font_families_cache = {}
@@ -91,6 +92,9 @@ def _ensure_qt_runtime():
             _qt_runtime_app = QGuiApplication([])
             return _qt_runtime_app
         return app
+
+
+ensure_qt_runtime = _ensure_qt_runtime
 
 
 def _normalize_font_path(path: str) -> str:
@@ -191,42 +195,46 @@ def register_font_file(path: str) -> list:
     cached = _font_families_cache.get(key)
     if cached is not None:
         return cached
-    if QGuiApplication.instance() is None:
-        return []
+    with _qt_runtime_lock:
+        cached = _font_families_cache.get(key)
+        if cached is not None:
+            return cached
+        if QGuiApplication.instance() is None:
+            return []
 
-    families = []
-    font_id = -1
-    try:
-        font_id = QFontDatabase.addApplicationFont(path)
-        families = list(QFontDatabase.applicationFontFamilies(font_id)) if font_id >= 0 else []
-        if any(qt_family_is_ambiguous(name) for name in families):
-            sanitized, original_names = _sanitized_font_bytes(path)
-            if sanitized is not None:
-                QFontDatabase.removeApplicationFont(font_id)
-                font_id = QFontDatabase.addApplicationFontFromData(sanitized)
-                families = list(QFontDatabase.applicationFontFamilies(font_id)) if font_id >= 0 else []
-                # 旧配置/富文本样式里可能仍存着原始名字（含中文变体），
-                # 记下「原名/去括号名 -> 文件」映射供 set_font 兜底。
-                if font_id >= 0:
-                    for name in original_names:
-                        for variant in (name, strip_qt_foundry_brackets(name)):
-                            if variant:
-                                _font_family_aliases.setdefault(variant.casefold(), path)
-                logger.info(
-                    'Registered bracketed font with sanitized families: %s -> %s',
-                    os.path.basename(path), families,
-                )
-            else:
-                logger.warning(
-                    'Font family uses Qt foundry brackets and could not be rewritten; '
-                    'QFont matching may pick a wrong font: %s', path,
-                )
-    except Exception:
-        logger.exception('Failed to register font: %s', path)
+        families = []
+        font_id = -1
+        try:
+            font_id = QFontDatabase.addApplicationFont(path)
+            families = list(QFontDatabase.applicationFontFamilies(font_id)) if font_id >= 0 else []
+            if any(qt_family_is_ambiguous(name) for name in families):
+                sanitized, original_names = _sanitized_font_bytes(path)
+                if sanitized is not None:
+                    QFontDatabase.removeApplicationFont(font_id)
+                    font_id = QFontDatabase.addApplicationFontFromData(sanitized)
+                    families = list(QFontDatabase.applicationFontFamilies(font_id)) if font_id >= 0 else []
+                    # 旧配置/富文本样式里可能仍存着原始名字（含中文变体），
+                    # 记下「原名/去括号名 -> 文件」映射供 set_font 兜底。
+                    if font_id >= 0:
+                        for name in original_names:
+                            for variant in (name, strip_qt_foundry_brackets(name)):
+                                if variant:
+                                    _font_family_aliases.setdefault(variant.casefold(), path)
+                    logger.info(
+                        'Registered bracketed font with sanitized families: %s -> %s',
+                        os.path.basename(path), families,
+                    )
+                else:
+                    logger.warning(
+                        'Font family uses Qt foundry brackets and could not be rewritten; '
+                        'QFont matching may pick a wrong font: %s', path,
+                    )
+        except Exception:
+            logger.exception('Failed to register font: %s', path)
 
-    families = [name for name in families if name and not qt_family_is_ambiguous(name)]
-    _font_families_cache[key] = families
-    return families
+        families = [name for name in families if name and not qt_family_is_ambiguous(name)]
+        _font_families_cache[key] = families
+        return families
 
 
 def _register_project_fonts() -> None:
@@ -266,20 +274,24 @@ def _register_system_fonts() -> bool:
     global _system_fonts_registered
     if _system_fonts_registered:
         return False
-    _system_fonts_registered = True
-    app = QGuiApplication.instance()
-    if app is None or app.platformName() not in ('offscreen', 'minimal'):
-        return False
-    count = 0
-    for font_dir in _system_font_dirs():
-        for root, _, filenames in os.walk(font_dir):
-            for filename in filenames:
-                if not filename.lower().endswith(('.ttf', '.otf', '.ttc', '.otc')):
-                    continue
-                register_font_file(os.path.join(root, filename))
-                count += 1
-    logger.info('Registered system fonts for headless Qt: %d files', count)
-    return count > 0
+    with _qt_runtime_lock:
+        if _system_fonts_registered:
+            return False
+        app = QGuiApplication.instance()
+        if app is None or app.platformName() not in ('offscreen', 'minimal'):
+            _system_fonts_registered = True
+            return False
+        count = 0
+        for font_dir in _system_font_dirs():
+            for root, _, filenames in os.walk(font_dir):
+                for filename in filenames:
+                    if not filename.lower().endswith(('.ttf', '.otf', '.ttc', '.otc')):
+                        continue
+                    register_font_file(os.path.join(root, filename))
+                    count += 1
+        _system_fonts_registered = True
+        logger.info('Registered system fonts for headless Qt: %d files', count)
+        return count > 0
 
 
 def _state() -> FontState:

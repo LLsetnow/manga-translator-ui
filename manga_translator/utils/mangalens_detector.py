@@ -912,18 +912,21 @@ def detect_bubbles_with_mangalens(
     model_path: Optional[Union[str, Path]] = None,
     **kwargs,
 ) -> BubbleDetectionResult:
+    from .gpu_lock import gpu_inference_guard
+
     use_cache = not bool(kwargs.get("return_annotated", False))
     cache_key = _make_mangalens_cache_key(image, model_path, kwargs) if use_cache else None
-    if use_cache and cache_key is not None:
-        cached = _mangalens_result_cache.get(cache_key)
-        if cached is not None:
-            return cached
+    with gpu_inference_guard():
+        if use_cache and cache_key is not None:
+            cached = _mangalens_result_cache.get(cache_key)
+            if cached is not None:
+                return cached
 
-    detector = get_mangalens_detector(model_path=model_path)
-    result = detector.detect(image, **kwargs)
-    if use_cache and cache_key is not None:
-        _put_cache(cache_key, result)
-    return result
+        detector = get_mangalens_detector(model_path=model_path)
+        result = detector.detect(image, **kwargs)
+        if use_cache and cache_key is not None:
+            _put_cache(cache_key, result)
+        return result
 
 
 def get_cached_bubbles_with_mangalens(

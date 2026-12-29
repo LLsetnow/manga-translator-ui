@@ -2425,124 +2425,129 @@ async def dispatch(
 
     await download_chinese_linebreak_models_if_enabled(config)
 
-    text_render.set_font(getattr(config.render, 'font_family', None) or text_render.DEFAULT_FONT_FAMILY)
-    text_regions = list(filter(lambda region: _region_render_value(region), text_regions))
+    # Qt6 font database, layout, and painting primitives are not safe to invoke
+    # concurrently across threads on Windows (e.g. ConcurrentPipeline render
+    # threads + streaming patch tasks). Serialize the synchronous Qt rendering
+    # body while keeping async network work outside the lock.
+    with text_render.qt_render_lock:
+        text_render.set_font(getattr(config.render, 'font_family', None) or text_render.DEFAULT_FONT_FAMILY)
+        text_regions = list(filter(lambda region: _region_render_value(region), text_regions))
 
-    result = resize_regions_to_font_size(
-        img,
-        text_regions,
-        config,
-        original_img,
-        return_debug_img,
-        skip_font_scaling=skip_font_scaling,
-        skip_text_replacements=skip_text_replacements,
-    )
-    sync_translation_raw_from_layout(
-        text_regions,
-        config,
-        skip_text_replacements=skip_text_replacements,
-    )
-
-    # Handle return value (may be tuple if debug image is included)
-    if return_debug_img and isinstance(result, tuple):
-        dst_points_list, debug_img = result
-    else:
-        dst_points_list = result
-        debug_img = None
-
-    # 自动富文本规则必须等普通字符串完成替换、断句和自动换行后再生成文档；
-    # 对命中的少量区域补做一次富文本测量，确保局部字号、倍率、描边等样式
-    # 反映到最终渲染框。第二次测量跳过替换，BR 结构也不会再次被改写。
-    automatic_rich_indices = [
-        index for index, region in enumerate(text_regions)
-        if getattr(region, '_rich_text_rules_applied', False)
-    ]
-    if automatic_rich_indices:
-        automatic_regions = [text_regions[index] for index in automatic_rich_indices]
-        automatic_points = resize_regions_to_font_size(
+        result = resize_regions_to_font_size(
             img,
-            automatic_regions,
+            text_regions,
             config,
             original_img,
-            False,
+            return_debug_img,
             skip_font_scaling=skip_font_scaling,
-            skip_text_replacements=True,
+            skip_text_replacements=skip_text_replacements,
         )
-        for index, points, region in zip(automatic_rich_indices, automatic_points, automatic_regions):
-            dst_points_list[index] = points
-            try:
-                delattr(region, '_rich_text_rules_applied')
-            except Exception:
-                pass
+        sync_translation_raw_from_layout(
+            text_regions,
+            config,
+            skip_text_replacements=skip_text_replacements,
+        )
 
-    # Layout's 'center' anchor starts from the OCR box. After the final
-    # measurement, move the body toward the center of a verified complete
-    # bubble without changing font size, line breaks or manual editor anchors.
-    if original_img is not None and config.render.center_text_in_bubble and not skip_font_scaling:
-        for index, (region, points) in enumerate(zip(text_regions, dst_points_list)):
-            if points is None:
-                continue
-            body_center_y = None
-            if is_rich_text_document(_region_render_value(region)):
-                reference = _calc_region_dst_points_for_font(
-                    region,
-                    region.font_size,
-                    _resolve_region_render_horizontal(region),
-                    _resolve_line_spacing_multiplier(region, config),
-                    _resolve_letter_spacing_multiplier(region, config),
-                    config,
-                    anchor_mode='center',
-                )
-                if reference is None:
-                    continue
-                # Ruby and decoration can move the box center away from the
-                # body center; do not use their extents as the optical anchor.
-                body_center_y = np.mean(points[..., 1] - reference[..., 1]) + region.center[1]
-            dst_points_list[index] = vertically_center_in_bubble(
+        # Handle return value (may be tuple if debug image is included)
+        if return_debug_img and isinstance(result, tuple):
+            dst_points_list, debug_img = result
+        else:
+            dst_points_list = result
+            debug_img = None
+
+        # 自动富文本规则必须等普通字符串完成替换、断句和自动换行后再生成文档；
+        # 对命中的少量区域补做一次富文本测量，确保局部字号、倍率、描边等样式
+        # 反映到最终渲染框。第二次测量跳过替换，BR 结构也不会再次被改写。
+        automatic_rich_indices = [
+            index for index, region in enumerate(text_regions)
+            if getattr(region, '_rich_text_rules_applied', False)
+        ]
+        if automatic_rich_indices:
+            automatic_regions = [text_regions[index] for index in automatic_rich_indices]
+            automatic_points = resize_regions_to_font_size(
+                img,
+                automatic_regions,
+                config,
                 original_img,
-                region.xyxy,
-                points,
-                (other for j, other in enumerate(dst_points_list) if j != index and other is not None),
-                body_center_y=body_center_y,
+                False,
+                skip_font_scaling=skip_font_scaling,
+                skip_text_replacements=True,
             )
+            for index, points, region in zip(automatic_rich_indices, automatic_points, automatic_regions):
+                dst_points_list[index] = points
+                try:
+                    delattr(region, '_rich_text_rules_applied')
+                except Exception:
+                    pass
 
-    # 先完成所有区域的特效/描边，再绘制所有正文；否则后绘制区域的
-    # 描边会覆盖先前区域的文字，尤其是相邻或重叠文本框。
-    for paint_part in ("effects", "stroke", "fill"):
-        for region_idx, (region, dst_points) in enumerate(
-            tqdm(
-                zip(text_regions, dst_points_list),
-                f'[render:{paint_part}]',
-                total=len(text_regions),
-            )
-        ):
-            region.dst_points = dst_points
-            try:
-                render_value = _region_render_value(region)
-                if not render_value or (
-                    isinstance(render_value, str) and not render_value.strip()
-                ):
-                    logger.info(
-                        f"[RENDER] 跳过空文本区域: text='{region.text[:20] if region.text else ''}', "
-                        f"translation='{_translation_preview(render_value, 20)}'"
-                    )
+        # Layout's 'center' anchor starts from the OCR box. After the final
+        # measurement, move the body toward the center of a verified complete
+        # bubble without changing font size, line breaks or manual editor anchors.
+        if original_img is not None and config.render.center_text_in_bubble and not skip_font_scaling:
+            for index, (region, points) in enumerate(zip(text_regions, dst_points_list)):
+                if points is None:
                     continue
-
-                line_spacing_multiplier = _resolve_line_spacing_multiplier(region, config)
-                img = render(
-                    img,
-                    region,
-                    dst_points,
-                    not config.render.no_hyphenation,
-                    line_spacing_multiplier,
-                    config.render.disable_font_border,
-                    config,
-                    render_alpha=render_alpha,
-                    paint_part=paint_part,
+                body_center_y = None
+                if is_rich_text_document(_region_render_value(region)):
+                    reference = _calc_region_dst_points_for_font(
+                        region,
+                        region.font_size,
+                        _resolve_region_render_horizontal(region),
+                        _resolve_line_spacing_multiplier(region, config),
+                        _resolve_letter_spacing_multiplier(region, config),
+                        config,
+                        anchor_mode='center',
+                    )
+                    if reference is None:
+                        continue
+                    # Ruby and decoration can move the box center away from the
+                    # body center; do not use their extents as the optical anchor.
+                    body_center_y = np.mean(points[..., 1] - reference[..., 1]) + region.center[1]
+                dst_points_list[index] = vertically_center_in_bubble(
+                    original_img,
+                    region.xyxy,
+                    points,
+                    (other for j, other in enumerate(dst_points_list) if j != index and other is not None),
+                    body_center_y=body_center_y,
                 )
-            except Exception:
-                raise
-    
+
+        # 先完成所有区域的特效/描边，再绘制所有正文；否则后绘制区域的
+        # 描边会覆盖先前区域的文字，尤其是相邻或重叠文本框。
+        for paint_part in ("effects", "stroke", "fill"):
+            for region_idx, (region, dst_points) in enumerate(
+                tqdm(
+                    zip(text_regions, dst_points_list),
+                    f'[render:{paint_part}]',
+                    total=len(text_regions),
+                )
+            ):
+                region.dst_points = dst_points
+                try:
+                    render_value = _region_render_value(region)
+                    if not render_value or (
+                        isinstance(render_value, str) and not render_value.strip()
+                    ):
+                        logger.info(
+                            f"[RENDER] 跳过空文本区域: text='{region.text[:20] if region.text else ''}', "
+                            f"translation='{_translation_preview(render_value, 20)}'"
+                        )
+                        continue
+
+                    line_spacing_multiplier = _resolve_line_spacing_multiplier(region, config)
+                    img = render(
+                        img,
+                        region,
+                        dst_points,
+                        not config.render.no_hyphenation,
+                        line_spacing_multiplier,
+                        config.render.disable_font_border,
+                        config,
+                        render_alpha=render_alpha,
+                        paint_part=paint_part,
+                    )
+                except Exception:
+                    raise
+
     if return_debug_img and debug_img is not None:
         return img, debug_img
     return img
